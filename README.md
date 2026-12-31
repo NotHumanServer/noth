@@ -47,7 +47,7 @@ URL 実行ではまず bootstrap が動きます(macOS 標準の bash 3.2 でも
 
 gum / jq / cargo が無い、または bash が古い(4.4 未満)ときは、`devenv` があれば自動で `devenv shell` に入り直します。リポジトリ外の cwd からも実行できます。
 
-任意 feature の選択(`config.toml` で有効な module は選択済み)、ビルド、`--version` と `config check` による検証、`noth.prev` への退避つきの配置、常駐の再起動・登録を順に進めます。常駐の定義が登録済みなら、その `-c` / `NOTH_HOME` の設定を基準にし、登録し直すときも引き継ぎます(PATH は既存の定義の値を引き継ぎ、新規登録ではログインシェルの PATH を使います。`.zshrc` だけで足している PATH は入りません)。常駐の操作と、launchd / systemd 管理外の `noth run` の停止は、`--service` / `--stop-foreground` を指定しないかぎり、そのつど確認します。
+任意 feature の選択(`config.toml` で有効な module は選択済み)、ビルド、(macOS)nix store への依存の除去、`--version` と `config check` による検証、`noth.prev` への退避つきの配置、常駐の再起動・登録を順に進めます。常駐の定義が登録済みなら、その `-c` / `NOTH_HOME` の設定を基準にし、登録し直すときも引き継ぎます(PATH は既存の定義の値を引き継ぎ、新規登録ではログインシェルの PATH を使います。`.zshrc` だけで足している PATH は入りません)。macOS で nix のシェル環境からビルドすると `/nix/store` の dylib がリンクされ、store の掃除で起動できなくなるため、libiconv は OS のものに向け直して署名し直し、他に残っていれば配置せずに中止します。常駐の操作と、launchd / systemd 管理外の `noth run` の停止は、`--service` / `--stop-foreground` を指定しないかぎり、そのつど確認します。
 
 主なフラグ(TTY が無い場合は `--features` と `--service` が必須です)。
 

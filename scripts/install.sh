@@ -768,6 +768,47 @@ else
     echo "ビルド完了($(( SECONDS - started )) 秒)"
 fi
 
+# nix のシェル環境でビルドすると /nix/store の dylib がそのままリンクされ、store の掃除で消えると起動できなくなる。
+# libiconv は macOS にもあるので向き先を変え、他に残っていれば失敗にする。
+# /usr/lib の dylib は dyld の共有キャッシュにあって実ファイルが無いため、ファイルの有無では確かめられない
+detach_from_nix_store() {
+    local bin="$1" libs dep args=()
+    libs="$(otool -L "${bin}" | tail -n +2)" || { echo "エラー: otool で依存を調べられません: ${bin}" >&2; return 1; }
+    while read -r dep _; do
+        [[ "${dep}" == /nix/store/*/libiconv.2.dylib ]] || continue
+        args+=(-change "${dep}" /usr/lib/libiconv.2.dylib)
+    done <<<"${libs}"
+    if (( ${#args[@]} > 0 )); then
+        echo "nix store の libiconv への依存を /usr/lib/libiconv.2.dylib に置き換えます"
+        # 書き換えると署名が無効になり、署名し直すまで起動できない
+        install_name_tool "${args[@]}" "${bin}" >>"${LOG_FILE}" 2>&1 \
+            || { echo "エラー: 依存の書き換えに失敗しました(ログ: ${LOG_FILE})" >&2; return 1; }
+        codesign --force --sign - "${bin}" >>"${LOG_FILE}" 2>&1 \
+            || { echo "エラー: 署名し直せませんでした(ログ: ${LOG_FILE})" >&2; return 1; }
+        libs="$(otool -L "${bin}" | tail -n +2)" || return 1
+    fi
+    if grep -F /nix/store/ <<<"${libs}" >&2; then
+        echo "エラー: 上の /nix/store の dylib に依存しています。nix store の掃除で消えると起動できなくなります" >&2
+        return 1
+    fi
+    "${bin}" --version >/dev/null || { echo "エラー: 配置するバイナリが起動しません" >&2; return 1; }
+}
+
+# target/ の成果物は書き換えず、コピーを直して検証・配置する。
+# 前のビルドの成果物が消えた store を指したままのこともあるので、検証より先に直す
+STAGE_DIR=""
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    if (( DRY_RUN )); then
+        echo "[dry-run] ${NEW_BIN} のコピーから /nix/store への依存を外し、起動を確かめる"
+    else
+        STAGE_DIR="$(mktemp -d)" || die "一時ディレクトリを作れません"
+        trap 'rm -rf -- "${STAGE_DIR}"' EXIT
+        cp "${NEW_BIN}" "${STAGE_DIR}/noth" || die "一時ディレクトリへのコピーに失敗しました"
+        detach_from_nix_store "${STAGE_DIR}/noth" || die "配置を止めました(${DEST} は変更していません)"
+        NEW_BIN="${STAGE_DIR}/noth"
+    fi
+fi
+
 new_version=""
 if (( DRY_RUN )); then
     run "${NEW_BIN}" --version
@@ -795,11 +836,10 @@ fi
 install_atomically() {
     local src="$1" dst="$2"
     INSTALL_TMP="$(mktemp "${PREFIX%/}/.noth.XXXXXX")" || return 1
-    trap 'rm -f -- "${INSTALL_TMP}"' EXIT
+    trap 'rm -f -- "${INSTALL_TMP}"; [[ -z "${STAGE_DIR}" ]] || rm -rf -- "${STAGE_DIR}"' EXIT
     cp ${3:+"$3"} "${src}" "${INSTALL_TMP}" || return 1
     chmod 755 "${INSTALL_TMP}" || return 1
     mv -f "${INSTALL_TMP}" "${dst}" || return 1
-    trap - EXIT
 }
 
 run mkdir -p "${PREFIX}"
@@ -809,6 +849,8 @@ if (( DRY_RUN )); then
 else
     [[ ! -e "${DEST}" ]] || install_atomically "${DEST}" "${DEST}.prev" -p || die "noth.prev への退避に失敗しました"
     install_atomically "${NEW_BIN}" "${DEST}" || die "配置に失敗しました"
+    [[ -z "${STAGE_DIR}" ]] || rm -rf -- "${STAGE_DIR}"
+    trap - EXIT
     echo "配置しました: ${DEST}"
 fi
 
