@@ -343,14 +343,17 @@ impl ApiError {
             || self.label.as_deref() == Some("quota_exceeded")
     }
 
-    /// RetryInfo.retryDelay("12s" や "1.5s")。Retry-After ヘッダが無いときの待ち時間に使う
+    /// RetryInfo.retryDelay("12s" や "1.5s")。Retry-After ヘッダが無いときの待ち時間に使う。
+    /// Duration に収まらない巨大な値は、上限を超えた待ち時間として扱う
     pub fn retry_delay(&self) -> Option<std::time::Duration> {
         let s = self
             .detail("google.rpc.RetryInfo")?
             .get("retryDelay")?
             .as_str()?;
         let secs: f64 = s.strip_suffix('s')?.parse().ok()?;
-        (secs.is_finite() && secs >= 0.0).then(|| std::time::Duration::from_secs_f64(secs))
+        (secs >= 0.0).then(|| {
+            std::time::Duration::try_from_secs_f64(secs).unwrap_or(std::time::Duration::MAX)
+        })
     }
 }
 
@@ -736,6 +739,16 @@ mod tests {
             Some(std::time::Duration::from_millis(1500))
         );
         assert_eq!(parse_error(&with("soon")).retry_delay(), None);
+        assert_eq!(parse_error(&with("-1s")).retry_delay(), None);
+        assert_eq!(parse_error(&with("NaNs")).retry_delay(), None);
+        // Duration に収まらない値でも落ちず、待ち時間の上限を超えたものとして扱う
+        for huge in ["1e300s", "1e400s"] {
+            assert_eq!(
+                parse_error(&with(huge)).retry_delay(),
+                Some(std::time::Duration::MAX),
+                "{huge}"
+            );
+        }
         assert_eq!(parse_error(quota_failure_error()).retry_delay(), None);
     }
 

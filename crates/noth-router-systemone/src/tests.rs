@@ -7,7 +7,7 @@ use noth_core::traits::{Answer, Question, Router};
 use serde_json::{Value, json};
 
 use crate::preset::from_section;
-use crate::retry::retry_delay;
+use crate::retry::{parse_retry_after, retry_delay};
 use crate::validate::validated_answers;
 use crate::wire::{build_request, error_body, parse_response};
 
@@ -135,6 +135,23 @@ fn retry_policy() {
     assert_eq!(retry_delay(401, None, 0), None);
     assert_eq!(retry_delay(429, Some(s(3)), 0), Some(s(3)));
     assert_eq!(retry_delay(429, Some(s(6)), 0), None);
+}
+
+#[test]
+fn retry_after_never_panics() {
+    assert_eq!(
+        parse_retry_after(" 1.5 "),
+        Some(Duration::from_millis(1500))
+    );
+    for bad in ["-1", "NaN", "soon"] {
+        assert_eq!(parse_retry_after(bad), None, "{bad}");
+    }
+    // Duration に収まらない値は上限を超えたものとして、待たずに諦める
+    for huge in ["1e300", "1e400"] {
+        let wait = parse_retry_after(huge);
+        assert_eq!(wait, Some(Duration::MAX), "{huge}");
+        assert_eq!(retry_delay(429, wait, 0), None, "{huge}");
+    }
 }
 
 #[test]
