@@ -15,6 +15,11 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(1_500);
 const FOOTER_FINISHED: &str = "-# ✅ 調べ終わりました";
 const FOOTER_FAILED: &str = "-# ⚠️ 調査に失敗しました";
 
+/// 進捗行をすべて省いても残る省略行と結びの行に空けておく文字数
+const TAIL_RESERVE: usize = 40;
+/// これより長い Ack には、上限を超えて結びの行が切れるため進捗を追記しない
+pub const MAX_ACK_CHARS: usize = MAX_CHARS - TAIL_RESERVE;
+
 fn icon(tool: &str) -> &'static str {
     match tool {
         "web_search" => "🔍",
@@ -155,6 +160,14 @@ mod tests {
         assert!(text.contains("件省略)"));
         assert!(text.contains(&lines[19]));
         assert!(!text.contains(&lines[0]));
+
+        // 進捗を出す最長の Ack でも、結びの行まで上限に収まる
+        let many = vec![lines[0].clone(); 9_999];
+        for footer in [FOOTER_FINISHED, FOOTER_FAILED] {
+            let text = render(&"あ".repeat(MAX_ACK_CHARS), &many, Some(footer));
+            assert!(text.chars().count() <= MAX_CHARS);
+            assert!(text.ends_with(footer));
+        }
 
         let short = render("ack", &lines[..2], None);
         assert_eq!(short, format!("ack\n{}\n{}", lines[0], lines[1]));

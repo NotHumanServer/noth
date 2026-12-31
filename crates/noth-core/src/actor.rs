@@ -1142,9 +1142,11 @@ impl Actor {
         // 黙って起動した Worker は、人どうしの会話に気配を出さないため出さない
         let typing = (run.origin == Origin::Request)
             .then(|| AbortOnDrop(self.spawn_typing(run.channel_id).abort_handle()));
-        // 2,000 文字を超えた Ack は分割投稿されていて、最後の断片に Ack 全体を書き戻せないので進捗を出さない
-        let progress_target = progress_target
-            .filter(|(_, ack)| pool.show_progress && ack.chars().count() <= progress::MAX_CHARS);
+        // 2,000 文字を超えた Ack は分割投稿されていて、最後の断片に Ack 全体を書き戻せない。
+        // それに近い長さでも結びの行が入りきらないので、進捗を出さない
+        let progress_target = progress_target.filter(|(_, ack)| {
+            pool.show_progress && ack.chars().count() <= progress::MAX_ACK_CHARS
+        });
         let (progress_tx, progress) = if let Some((ack_message_id, ack)) = progress_target {
             let (tx, rx) = mpsc::unbounded_channel();
             let (done_tx, done_rx) = oneshot::channel();

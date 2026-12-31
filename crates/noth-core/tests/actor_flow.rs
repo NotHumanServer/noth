@@ -3858,3 +3858,14 @@ async fn request_report_with_only_a_goal_line_is_treated_as_empty() {
     let turns = h.store.active_turns(GUILD).await.unwrap();
     assert_eq!(turns.last().unwrap().kind, TurnKind::Conclusion);
 }
+
+#[tokio::test]
+async fn no_progress_is_shown_when_the_ack_leaves_no_room_for_the_footer() {
+    let mut h = Harness::with_worker().await;
+    h.router.set(with_delivery(spawn_answers(), "abort"));
+    h.provider
+        .script_text(&format!("{}\n[Goal]\n天気", "あ".repeat(1_990)));
+    h.say(GENERAL, "天気調べて").await;
+    assert_eq!(h.process_next_job().await, "join");
+    assert!(h.channel.edits.lock().unwrap().is_empty());
+}
