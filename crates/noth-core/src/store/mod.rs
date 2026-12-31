@@ -735,13 +735,22 @@ impl Store {
     pub async fn append_turn(&self, guild: GuildId, turn: &Turn) -> Result<i64> {
         insert_turn(&self.pool, guild, turn).await
     }
-    /// 未昇格バッファのブロックを Layer 3 へ移す。途中で落ちても二重昇格や取りこぼしが起きないよう 1 トランザクションにする
-    pub async fn promote_block(&self, guild: GuildId, turn: &Turn, ids: &[i64]) -> Result<i64> {
+    /// 未昇格バッファのブロックを Layer 3 へ移す。途中で落ちても二重昇格や取りこぼしが起きないよう 1 トランザクションにする。
+    /// 本文を組み立てた後に隠された行があれば、その本文を Layer 3 に入れないよう何も書かずに None を返す。残りの行は次の昇格で拾う
+    pub async fn promote_block(
+        &self,
+        guild: GuildId,
+        turn: &Turn,
+        ids: &[i64],
+    ) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
         let turn_id = insert_turn(&mut *tx, guild, turn).await?;
-        promote_rows(&mut tx, ids, turn_id).await?;
+        if promote_rows(&mut tx, ids, turn_id).await? < ids.len() as u64 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
-        Ok(turn_id)
+        Ok(Some(turn_id))
     }
     /// 応答の投稿後に Layer 3 へ残す一式。trigger だけ残って response が無い状態を作らないよう 1 トランザクションにする
     pub async fn record_reply(
@@ -1246,19 +1255,23 @@ async fn insert_run<'e>(
     Ok(())
 }
 
+/// 除外で隠した行は昇格させない。昇格させた行数を返す
 async fn promote_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     ids: &[i64],
     turn_id: i64,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut promoted = 0;
     for id in ids {
-        sqlx::query("UPDATE messages SET promoted_turn_id = ? WHERE id = ?")
-            .bind(turn_id)
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
+        promoted +=
+            sqlx::query("UPDATE messages SET promoted_turn_id = ? WHERE id = ? AND hidden = 0")
+                .bind(turn_id)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
     }
-    Ok(())
+    Ok(promoted)
 }
 
 async fn write_usage<'e>(
@@ -1617,6 +1630,39 @@ mod tests {
         assert_eq!(s.abort_pending_runs(G).await.unwrap(), 0);
         // aborted にされた queued の run は後から running にならない
         assert!(!s.start_run("r1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn hidden_rows_are_never_promoted() {
+        let s = Store::open_memory().await.unwrap();
+        let a = s.insert_message(&incoming(1, false, "a")).await.unwrap();
+        let b = s.insert_message(&incoming(2, false, "b")).await.unwrap();
+        s.hide_messages(&[a]).await.unwrap();
+        let turn = |role, kind| Turn {
+            id: None,
+            role,
+            kind,
+            text: "a b".into(),
+            chunk_id: None,
+        };
+        let block = turn(Role::User, TurnKind::Buffer);
+        // 隠した行を含むブロックは、本文ごと Layer 3 に入れない
+        assert_eq!(s.promote_block(G, &block, &[a, b]).await.unwrap(), None);
+        assert!(s.active_turns(G).await.unwrap().is_empty());
+        let promoted = async |id| s.message(id).await.unwrap().unwrap().promoted_turn_id;
+        assert_eq!(promoted(b).await, None);
+
+        s.record_reply(
+            G,
+            &turn(Role::User, TurnKind::Trigger),
+            &turn(Role::Assistant, TurnKind::Response),
+            &[a, b],
+            &Usage::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(promoted(a).await, None);
+        assert!(promoted(b).await.is_some());
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! 指定はカテゴリでもよいので、Channel が配下のチャンネルとスレッドを展開した ID の集合(`set_expanded`)も持ち、Core と tool は ID だけで判定できる
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use crate::judge::JudgeBatch;
 use crate::store::{MessageRow, Store};
@@ -33,9 +34,17 @@ struct State {
     config: BTreeSet<ChannelId>,
     commanded: BTreeSet<ChannelId>,
     expanded: BTreeSet<ChannelId>,
+    /// コマンドで足した指定の展開を待っている間は true。足す前に受信した発言は、Channel が親をたどって確かめていないので、判定や投稿も待たせる。
+    /// 起動時の展開待ちでは、受信した発言は確かめ済みなので立てない
+    unchecked: bool,
 }
 
 impl State {
+    /// 展開は指定そのものを含むので、欠けていれば指定が変わる前の古い展開と分かる
+    fn expansion_covers_specification(&self) -> bool {
+        self.config.is_subset(&self.expanded) && self.commanded.is_subset(&self.expanded)
+    }
+
     fn contains(&self, id: &ChannelId) -> bool {
         self.config.contains(id) || self.commanded.contains(id) || self.expanded.contains(id)
     }
@@ -111,7 +120,17 @@ impl ChannelExclusions {
         if changed {
             self.purge().await;
         }
-        // 隠し終えてから解く。先に解くと、止めていた復元が隠す前の行を拾う
+        // 隠し終えてから解く。先に解くと、止めていた復元が隠す前の行を拾う。
+        // 作っている間に指定が足されていたら解かない。`changes` の通知で、新しい指定の展開がもう一度届く
+        let mut state = self.write_state();
+        if state.expansion_covers_specification() {
+            self.release(&mut state);
+        }
+    }
+
+    /// 指定の変更と競合して解いてしまわないよう、`state` のロックを持ったまま呼ぶ
+    fn release(&self, state: &mut State) {
+        state.unchecked = false;
         self.inner.expansion_pending.send_replace(false);
     }
 
@@ -129,6 +148,16 @@ impl ChannelExclusions {
     pub async fn wait_expanded(&self) {
         let mut rx = self.inner.expansion_pending.subscribe();
         let _ = rx.wait_for(|pending| !*pending).await;
+    }
+
+    /// コマンドで足した指定の展開を `limit` まで待つ。間に合わず、どのチャンネルが除外対象か分からないままなら false
+    pub async fn wait_checked(&self, limit: Duration) -> bool {
+        if !self.read_state().unchecked {
+            return true;
+        }
+        tokio::time::timeout(limit, self.wait_expanded())
+            .await
+            .is_ok()
     }
 
     /// Layer 3 に入る前で、まだ隠していない発言があるチャンネル。展開に載らないチャンネル(アーカイブ済みのスレッドなど)の洗い出し用
@@ -253,7 +282,13 @@ impl ChannelExclusions {
                 .add_ignored_channel(self.inner.guild, channel, by)
                 .await?;
         }
-        self.write_state().commanded.insert(channel);
+        {
+            let mut state = self.write_state();
+            state.commanded.insert(channel);
+            // カテゴリなら、配下のチャンネルは Channel が展開を作り直すまで分からない
+            state.unchecked = true;
+            self.inner.expansion_pending.send_replace(true);
+        }
         self.notify_changed();
         self.purge().await;
         Ok(AddOutcome::Added)
@@ -280,7 +315,14 @@ impl ChannelExclusions {
                 .remove_ignored_channel(self.inner.guild, channel)
                 .await?;
         }
-        self.write_state().commanded.remove(&channel);
+        {
+            let mut state = self.write_state();
+            state.commanded.remove(&channel);
+            // 指定が空なら展開は要らない。Channel が作り直さないこともあるので、ここで解く
+            if state.config.is_empty() && state.commanded.is_empty() {
+                self.release(&mut state);
+            }
+        }
         self.notify_changed();
         Ok(if in_config {
             RemoveOutcome::RemovedStillInConfig
@@ -557,6 +599,50 @@ mod tests {
         waiter.await.unwrap();
         assert!(!ex.expansion_pending());
         assert_eq!(ex.filter_rows(rows).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn adding_by_command_waits_for_an_expansion_that_includes_it() {
+        let store = Store::open_memory().await.unwrap();
+        let ex = ChannelExclusions::new(G);
+        ex.attach(store.clone()).await.unwrap();
+        let id = store.insert_message(&incoming(1, 11)).await.unwrap();
+        let rows = vec![store.message(id).await.unwrap().unwrap()];
+        let short = Duration::from_millis(10);
+        assert!(ex.wait_checked(short).await);
+
+        // 10 はカテゴリで、配下の 11 はまだ除外対象と分からない
+        ex.add(10, 9).await.unwrap();
+        assert!(ex.expansion_pending());
+        assert!(ex.filter_rows(rows.clone()).await.is_empty());
+        assert!(!ex.wait_checked(short).await);
+
+        // add の前の指定から作られた展開が後から届いても、解かない
+        ex.set_expanded([]).await;
+        assert!(!ex.wait_checked(short).await);
+
+        ex.set_expanded([10, 11]).await;
+        assert!(ex.wait_checked(short).await);
+        assert!(!ex.expansion_pending());
+        assert!(ex.is_channel_excluded(11));
+        assert!(store.unjudged_messages(G).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn emptying_the_specification_stops_waiting_for_the_expansion() {
+        let ex = ChannelExclusions::new(G);
+        ex.add(10, 9).await.unwrap();
+        ex.remove(10).await.unwrap();
+        assert!(!ex.expansion_pending());
+        assert!(ex.wait_checked(Duration::ZERO).await);
+    }
+
+    #[tokio::test]
+    async fn startup_pending_does_not_hold_messages_checked_on_receipt() {
+        let ex = ChannelExclusions::new(G);
+        ex.set_config([1]);
+        ex.mark_expansion_pending();
+        assert!(ex.wait_checked(Duration::ZERO).await);
     }
 
     #[tokio::test]

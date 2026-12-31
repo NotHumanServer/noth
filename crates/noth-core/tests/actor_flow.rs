@@ -21,8 +21,26 @@ const GUILD: GuildId = 1;
 const GENERAL: ChannelId = 100;
 const RANDOM: ChannelId = 200;
 
+/// 処理の途中で除外が確定する場面を作る。仕掛けたモックが呼ばれたときに 1 回だけ、チャンネルを除外に足して展開まで済ませる
+#[derive(Default)]
+struct ExcludeWhenCalled(Mutex<Option<(noth_core::exclusion::ChannelExclusions, ChannelId)>>);
+
+impl ExcludeWhenCalled {
+    fn arm(&self, ex: &noth_core::exclusion::ChannelExclusions, channel: ChannelId) {
+        *self.0.lock().unwrap() = Some((ex.clone(), channel));
+    }
+    async fn fire(&self) {
+        let armed = self.0.lock().unwrap().take();
+        if let Some((ex, channel)) = armed {
+            ex.add(channel, 1).await.unwrap();
+            ex.set_expanded([channel]).await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct MockChannel {
+    exclude_on_send: ExcludeWhenCalled,
     sent: Mutex<Vec<(ChannelId, String)>>,
     /// sent と同じ順の reply_to
     reply_to: Mutex<Vec<Option<MessageId>>>,
@@ -55,6 +73,7 @@ impl Channel for MockChannel {
         text: &str,
         reply_to: Option<MessageId>,
     ) -> Result<MessageId> {
+        self.exclude_on_send.fire().await;
         self.reply_to.lock().unwrap().push(reply_to);
         let mut sent = self.sent.lock().unwrap();
         sent.push((channel_id, text.to_string()));
@@ -97,6 +116,7 @@ impl Channel for MockChannel {
 
 #[derive(Default)]
 struct MockRouter {
+    exclude_on_decide: ExcludeWhenCalled,
     answers: Mutex<HashMap<String, Answer>>,
     states: Mutex<Vec<RouterState>>,
     fail: AtomicBool,
@@ -119,6 +139,7 @@ impl Router for MockRouter {
         _questions: &[(String, Question)],
     ) -> Result<Decision> {
         self.states.lock().unwrap().push(state.clone());
+        self.exclude_on_decide.fire().await;
         if self.fail.load(Ordering::SeqCst) {
             return Err(Error::Api {
                 status: 500,
@@ -139,6 +160,7 @@ impl Router for MockRouter {
 }
 
 struct MockProvider {
+    exclude_on_complete: ExcludeWhenCalled,
     prompts: Mutex<Vec<LayeredPrompt>>,
     fail: AtomicBool,
     /// fail 時に返す Api エラーの status と本文
@@ -151,6 +173,7 @@ struct MockProvider {
 impl MockProvider {
     fn new() -> Self {
         Self {
+            exclude_on_complete: ExcludeWhenCalled::default(),
             prompts: Mutex::default(),
             fail: AtomicBool::new(false),
             fail_with: Mutex::new((500, "boom".into())),
@@ -175,6 +198,7 @@ impl Provider for MockProvider {
         _params: &CompletionParams,
     ) -> Result<Completion> {
         self.prompts.lock().unwrap().push(prompt.clone());
+        self.exclude_on_complete.fire().await;
         if self.fail.load(Ordering::SeqCst) {
             let (status, body) = self.fail_with.lock().unwrap().clone();
             return Err(Error::Api { status, body });
@@ -591,6 +615,30 @@ impl Harness {
         msg.user_id = user_id;
         msg.bot_marker = bot_marker;
         self.store.insert_message(&msg).await.unwrap();
+    }
+
+    async fn attach_exclusions(&self) -> noth_core::exclusion::ChannelExclusions {
+        let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+        ex.attach(self.store.clone()).await.unwrap();
+        self.channel.exclusions.set(ex.clone()).unwrap();
+        ex
+    }
+
+    /// 投稿も記録もされていない。`sent` は除外の前に済んでいた投稿の数
+    async fn assert_dropped(&self, sent: usize) {
+        assert_eq!(self.sent().len(), sent, "{:?}", self.sent());
+        assert!(reactions_of(self).is_empty());
+        assert!(self.store.active_turns(GUILD).await.unwrap().is_empty());
+        assert!(
+            self.store
+                .buffered_messages(GUILD)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!memory_file(self).exists());
+        assert_eq!(self.actor.in_flight(), 0);
+        assert!(self.store.active_runs(GUILD).await.unwrap().is_empty());
     }
 
     fn router_calls(&self) -> usize {
@@ -3593,4 +3641,117 @@ async fn excluded_channel_never_reaches_judge_or_layer3() {
             t.text
         );
     }
+}
+
+#[tokio::test]
+async fn reply_is_dropped_when_the_channel_is_excluded_during_generation() {
+    let mut h = Harness::new().await;
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    h.provider.script_text("秘密だね\n[Memo] 秘密の話をした");
+    h.provider.exclude_on_complete.arm(&ex, RANDOM);
+    h.say(RANDOM, "Noth、秘密の話").await;
+    assert_eq!(h.prompts().len(), 1);
+    h.assert_dropped(0).await;
+}
+
+#[tokio::test]
+async fn provider_failure_is_not_posted_to_a_channel_excluded_meanwhile() {
+    let mut h = Harness::new().await;
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    h.provider.fail.store(true, Ordering::SeqCst);
+    h.provider.exclude_on_complete.arm(&ex, RANDOM);
+    h.say(RANDOM, "Noth、秘密の話").await;
+    h.assert_dropped(0).await;
+}
+
+#[tokio::test]
+async fn reply_is_not_recorded_when_the_channel_is_excluded_during_the_post() {
+    let mut h = Harness::new().await;
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    h.provider.script_text("秘密だね\n[Memo] 秘密の話をした");
+    h.channel.exclude_on_send.arm(&ex, RANDOM);
+    h.say(RANDOM, "Noth、秘密の話").await;
+    h.assert_dropped(1).await;
+}
+
+#[tokio::test]
+async fn worker_is_not_started_when_the_channel_is_excluded_meanwhile() {
+    // main の生成中。[Goal] の有無によらず Ack も 👀 も出さない
+    for reply in ["調べるね\n[Memo] 秘密\n[Goal]\n天気", "たぶん晴れ"] {
+        let mut h = Harness::with_worker().await;
+        let ex = h.attach_exclusions().await;
+        h.router.set(spawn_answers());
+        h.provider.script_text(reply);
+        h.provider.exclude_on_complete.arm(&ex, RANDOM);
+        h.say(RANDOM, "天気調べて").await;
+        h.assert_dropped(0).await;
+    }
+    // Ack の投稿中
+    let mut h = Harness::with_worker().await;
+    let ex = h.attach_exclusions().await;
+    h.router.set(spawn_answers());
+    h.provider
+        .script_text("調べるね\n[Memo] 秘密\n[Goal]\n天気");
+    h.channel.exclude_on_send.arm(&ex, RANDOM);
+    h.say(RANDOM, "天気調べて").await;
+    h.assert_dropped(1).await;
+}
+
+#[tokio::test]
+async fn nothing_starts_when_the_channel_is_excluded_during_the_judge() {
+    for a in [
+        supplement_answers(),
+        answers("react", 0.0, 0.0),
+        answers("reply_only", 0.0, 0.0),
+    ] {
+        let mut h = Harness::with_worker().await;
+        let ex = h.attach_exclusions().await;
+        h.router.set(a);
+        h.router.exclude_on_decide.arm(&ex, RANDOM);
+        h.say(RANDOM, "プランは月 $10 らしい").await;
+        assert_eq!(h.router_calls(), 1);
+        assert!(h.prompts().is_empty());
+        h.assert_dropped(0).await;
+    }
+}
+
+#[tokio::test]
+async fn judge_waits_for_the_expansion_of_a_category_added_by_command() {
+    const CATEGORY: ChannelId = 900;
+    let mut h = Harness::new().await;
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    ex.add(CATEGORY, 1).await.unwrap();
+    let expand = {
+        let ex = ex.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ex.set_expanded([CATEGORY, RANDOM]).await;
+        })
+    };
+    h.say(RANDOM, "Noth、秘密の話").await;
+    expand.await.unwrap();
+    assert_eq!(h.router_calls(), 0);
+    h.assert_dropped(0).await;
+}
+
+#[tokio::test]
+async fn unfinished_expansion_holds_the_batch_without_blocking_the_actor() {
+    const CATEGORY: ChannelId = 900;
+    let mut h = Harness::new().await;
+    h.actor.set_expansion_wait(Duration::from_millis(10));
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    ex.add(CATEGORY, 1).await.unwrap();
+    // 展開が終わらなくても戻ってくる。発言は捨てずに待たせる
+    h.say(GENERAL, "Noth はどう思う?").await;
+    assert_eq!(h.router_calls(), 0);
+    assert_eq!(h.store.unjudged_messages(GUILD).await.unwrap().len(), 1);
+
+    ex.set_expanded([CATEGORY, RANDOM]).await;
+    assert_eq!(h.process_next_job().await, "judge");
+    assert_eq!(h.sent().len(), 1);
 }

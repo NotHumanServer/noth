@@ -12,6 +12,7 @@ use crate::command::{CommandEnv, CommandHost, ContextSnapshot};
 use crate::config::{CompactorSettings, Config, HostInfo};
 use crate::deliverable;
 use crate::error::ErrorKind;
+use crate::exclusion::ChannelExclusions;
 use crate::judge::{
     self, Action, ActionInput, DeliveryStyle, JudgeAnswers, JudgeBatch, PendingMessage,
 };
@@ -44,6 +45,9 @@ const FALLBACK_KEEP_RECENT_TURNS: usize = 6;
 
 /// provider の失敗を同じチャンネルへ続けて知らせない間隔。トリガーがバッファに残るので、次の発言でも同じ失敗が起きうる
 const ERROR_POST_INTERVAL: Duration = Duration::from_secs(60);
+
+/// コマンドで足した除外の展開を待つ長さ。ふつうはキャッシュからすぐ作れる。actor を止め続けないよう区切る
+const EXPANSION_WAIT: Duration = Duration::from_secs(10);
 
 const PROGRESS_FINAL_WAIT: Duration = Duration::from_secs(10);
 
@@ -306,6 +310,7 @@ pub struct Actor {
     error_posted: HashMap<(ChannelId, FailureKind), Instant>,
     typing_interval: Duration,
     progress_interval: Duration,
+    expansion_wait: Duration,
 }
 
 /// provider 失敗の通知を出す場面
@@ -433,6 +438,7 @@ impl Actor {
             error_posted: HashMap::new(),
             typing_interval: TYPING_INTERVAL,
             progress_interval: progress::DEFAULT_INTERVAL,
+            expansion_wait: EXPANSION_WAIT,
         })
     }
 
@@ -462,6 +468,38 @@ impl Actor {
         self.progress_interval = interval;
     }
 
+    /// テストで除外の展開が終わらない場合を短い時間で観測するため
+    pub fn set_expansion_wait(&mut self, wait: Duration) {
+        self.expansion_wait = wait;
+    }
+
+    /// 判定や生成の間に除外されたかもしれないので、投稿や記録の直前に確かめる。
+    /// 展開が間に合わず確かめられないときは、除外した側に倒す
+    async fn excluded_meanwhile(&self, channel_id: ChannelId) -> bool {
+        let Some(ex) = self.channel.exclusions() else {
+            return false;
+        };
+        let excluded =
+            !ex.wait_checked(self.expansion_wait).await || ex.is_channel_excluded(channel_id);
+        if excluded {
+            tracing::info!(
+                channel_id,
+                "処理の途中でチャンネルが除外されたため、投稿も記録もしません"
+            );
+        }
+        excluded
+    }
+
+    /// 除外の展開が済むまで、発言群を actor の外で待たせる。発言は未判定のまま残るので、先に終了しても次の起動で拾う
+    fn hold_until_expanded(&self, ex: ChannelExclusions, batch: JudgeBatch) {
+        tracing::warn!(channel = %batch.channel_name, "除外の展開が済むまで、発言の Judge を待ちます");
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            ex.wait_expanded().await;
+            let _ = jobs.send(Job::Judge(batch));
+        });
+    }
+
     /// worker が無効なら 0
     pub fn worker_timeout(&self) -> Duration {
         self.worker.as_ref().map_or(Duration::ZERO, |w| w.timeout)
@@ -470,7 +508,13 @@ impl Actor {
     /// 判定 → TopicChunk 割り当て → (介入するなら)応答と昇格を 1 ユニットとして行う
     pub async fn handle_judge(&mut self, batch: JudgeBatch) -> Result<()> {
         let batch = match self.channel.exclusions() {
-            Some(ex) => ex.filter_batch(batch).await,
+            Some(ex) => {
+                if !batch.messages.is_empty() && !ex.wait_checked(self.expansion_wait).await {
+                    self.hold_until_expanded(ex, batch);
+                    return Ok(());
+                }
+                ex.filter_batch(batch).await
+            }
             None => batch,
         };
         let (Some(first), Some(last)) = (batch.messages.first(), batch.messages.last()) else {
@@ -556,6 +600,10 @@ impl Actor {
                 latency_ms,
             )
             .await?;
+
+        if self.excluded_meanwhile(batch.channel_id).await {
+            return Ok(());
+        }
 
         let is_noise = answers.is_noise_for(cued);
         // ノイズの本文は要約にも新しいチャンクの種にもしない。チャンクが無いときだけは割り当て先が要るので作る
@@ -711,10 +759,14 @@ impl Actor {
 
         let active_log = self.store.active_turns(guild).await?;
         let prompt = self.prompt(active_log, tail);
-        let completion = match self
+        let completion = self
             .complete_with_typing(batch.channel_id, &prompt, Purpose::Main, None)
-            .await
-        {
+            .await;
+        // 失敗の知らせも投稿なので、成否を見る前に確かめる
+        if self.excluded_meanwhile(batch.channel_id).await {
+            return Ok(());
+        }
+        let completion = match completion {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "main の生成に失敗しました。バッファに残します");
@@ -817,6 +869,9 @@ impl Actor {
             return Ok(());
         }
 
+        if self.excluded_meanwhile(batch.channel_id).await {
+            return Ok(());
+        }
         // [Memo] だけの応答は何も投稿しないが、覚えた事実を main が次のターンから知っているよう Layer 3 には残す
         if !silent_reply {
             self.note_conversation(batch);
@@ -953,6 +1008,9 @@ impl Actor {
                 }
             }
         };
+        if self.excluded_meanwhile(batch.channel_id).await {
+            return Ok(());
+        }
         self.note_conversation(batch);
 
         let trigger_message_id = match row_ids.iter().max() {
@@ -1808,7 +1866,17 @@ impl Actor {
         for (chunk_id, rows) in groups {
             let turn = layers::buffer_turn(chunk_id, &rows_to_lines(&rows));
             let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-            self.store.promote_block(self.guild, &turn, &ids).await?;
+            if self
+                .store
+                .promote_block(self.guild, &turn, &ids)
+                .await?
+                .is_none()
+            {
+                tracing::info!(
+                    chunk_id,
+                    "昇格の直前に除外された発言があるため、次の昇格に回します"
+                );
+            }
         }
         Ok(())
     }
