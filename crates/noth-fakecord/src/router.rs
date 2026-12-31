@@ -1,6 +1,10 @@
 //! axum の Router。全ルートをここで登録する(ハンドラの本体は各モジュール)
-use axum::Router;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use axum::{Json, Router};
 
 use crate::state::AppState;
 use crate::{control, gateway, rest};
@@ -102,11 +106,28 @@ fn fake_api() -> Router<AppState> {
         .route("/status", get(control::status))
 }
 
+/// 127.0.0.1 で待ち受けていても、DNS rebinding を使えばブラウザのページから同一オリジンとして届く。
+/// そのとき Host には攻撃側の名前が入るので、ローカルの名前以外を拒否する
+async fn require_local_host(request: Request, next: Next) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let name = host.split_once(':').map_or(host, |(name, _port)| name);
+    if name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost") {
+        return next.run(request).await;
+    }
+    let error = "Host は 127.0.0.1 か localhost だけを受け付けます".to_string();
+    (StatusCode::FORBIDDEN, Json(control::ErrorBody { error })).into_response()
+}
+
 pub fn build(state: AppState) -> Router {
     Router::new()
         .nest("/api/v10", discord_api())
         .nest("/_fake", fake_api())
         // `GET /api/v10/gateway` が返す url。serenity は `?v=10&encoding=json` を付けてくる
         .route("/ws", get(gateway::ws_handler))
+        .layer(middleware::from_fn(require_local_host))
         .with_state(state)
 }
