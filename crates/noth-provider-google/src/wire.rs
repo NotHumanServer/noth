@@ -335,12 +335,30 @@ impl ApiError {
         })
     }
 
-    /// 上限到達は待っても回復しない。status や code の表記が形式ごとに違うため、
-    /// QuotaFailure・文言・code の3経路で判定する
+    /// 上限到達は待っても回復しない。1 分あたりの制限でも QuotaFailure や "quota" の文言が付くので、
+    /// 1 日の枠でなく RetryInfo があれば枯渇とみなさない。1 日の枠は RetryInfo が付いていても枯渇とする。
+    /// どちらでもなければ、status や code の表記が形式ごとに違うため、QuotaFailure・文言・code の3経路で判定する
     pub fn is_quota_exhausted(&self) -> bool {
+        if self.is_daily_quota() {
+            return true;
+        }
+        if self.retry_delay().is_some() {
+            return false;
+        }
         self.detail("google.rpc.QuotaFailure").is_some()
             || self.message.to_lowercase().contains("quota")
             || self.label.as_deref() == Some("quota_exceeded")
+    }
+
+    /// quotaId は `GenerateRequestsPerDayPerProjectPerModel-FreeTier` のような形
+    fn is_daily_quota(&self) -> bool {
+        self.detail("google.rpc.QuotaFailure")
+            .and_then(|d| d.get("violations"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.get("quotaId").and_then(Value::as_str))
+            .any(|id| id.contains("PerDay"))
     }
 
     /// RetryInfo.retryDelay("12s" や "1.5s")。Retry-After ヘッダが無いときの待ち時間に使う。
@@ -721,6 +739,35 @@ mod tests {
         let rate = r#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#;
         assert!(!parse_error(rate).is_quota_exhausted());
         assert!(!parse_error("not json").is_quota_exhausted());
+    }
+
+    #[test]
+    fn quota_period_and_retry_info_decide_exhaustion() {
+        let exhausted = |quota_ids: &[&str], retry_info: bool| {
+            let violations: Vec<_> = quota_ids.iter().map(|id| json!({"quotaId": id})).collect();
+            let mut details = vec![
+                json!({"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": violations}),
+            ];
+            if retry_info {
+                details.push(json!({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"}));
+            }
+            let raw = json!({"error": {
+                "code": 429,
+                "message": "You exceeded your current quota",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": details,
+            }});
+            parse_error(&raw.to_string()).is_quota_exhausted()
+        };
+        let minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        let day = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        assert!(!exhausted(&[minute], true));
+        assert!(!exhausted(&[], true));
+        // 1 日の枠は RetryInfo が付いていても、短く待つだけでは戻らない
+        assert!(exhausted(&[day], true));
+        assert!(exhausted(&[minute, day], true));
+        assert!(exhausted(&[day], false));
+        assert!(exhausted(&[minute], false));
     }
 
     #[test]
