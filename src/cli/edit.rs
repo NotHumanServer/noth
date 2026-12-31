@@ -1,10 +1,11 @@
 //! `config.toml` と `.env` を、コメントや並びを保ったまま書き換える
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use noth_core::config::Paths;
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 mod env;
@@ -16,6 +17,36 @@ mod value;
 pub use env::{env_set, env_unset, env_value, is_env_key};
 pub use modules::{disable_module, enable_module, enabled_list, replace_module};
 pub use value::{is_literal_secret, typed_value};
+
+/// 設定の編集どうしの排他。読み込みから書き込みまで保持する。
+/// 常駐の lock とは別のファイルなので、noth の稼働中でも編集できる
+pub struct EditLock {
+    _file: fs::File,
+}
+
+/// 他の編集が終わるまで待つ
+pub fn lock(p: &Paths) -> Result<EditLock> {
+    let path = p.home.join(".noth-edit.lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("{} を開けません", path.display()))?;
+    file.lock()
+        .with_context(|| format!("{} をロックできません", path.display()))?;
+    Ok(EditLock { _file: file })
+}
+
+/// `.env` の本文。無ければ空。読めないだけのファイルを空とみなすと、書き戻しで他のキーが消える
+pub fn read_env(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("{} を読めません", path.display())),
+    }
+}
 
 pub fn parse_doc(path: &Path) -> Result<DocumentMut> {
     let text =

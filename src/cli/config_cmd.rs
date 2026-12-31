@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -75,8 +75,9 @@ pub async fn run(cfg: Option<&Path>, cmd: ConfigCmd) -> Result<ExitCode> {
         }
         ConfigCmd::Set { key, value, string } => {
             let p = paths(cfg)?;
+            let lock = edit::lock(&p)?;
             if edit::is_env_key(&key) {
-                let text = std::fs::read_to_string(&p.env).unwrap_or_default();
+                let text = edit::read_env(&p.env)?;
                 edit::write_atomic(&p.env, &edit::env_set(&text, &key, &value)?, Some(0o600))?;
                 println!("{} に {key} を設定しました", p.env.display());
             } else {
@@ -97,13 +98,15 @@ pub async fn run(cfg: Option<&Path>, cmd: ConfigCmd) -> Result<ExitCode> {
                     println!("注意: {msg}");
                 }
             }
+            drop(lock);
             notify_restart_needed(cfg).await;
             Ok(ExitCode::SUCCESS)
         }
         ConfigCmd::Unset { key } => {
             let p = paths(cfg)?;
+            let lock = edit::lock(&p)?;
             let removed = if edit::is_env_key(&key) {
-                let text = std::fs::read_to_string(&p.env).unwrap_or_default();
+                let text = edit::read_env(&p.env)?;
                 let (out, found) = edit::env_unset(&text, &key);
                 if found {
                     edit::write_atomic(&p.env, &out, Some(0o600))?;
@@ -118,6 +121,7 @@ pub async fn run(cfg: Option<&Path>, cmd: ConfigCmd) -> Result<ExitCode> {
                 }
                 found
             };
+            drop(lock);
             if !removed {
                 eprintln!("キーが見つかりません: {key}");
                 return Ok(ExitCode::from(1));
@@ -139,18 +143,38 @@ struct Problems {
     soft: Vec<String>,
 }
 
+/// 検証用の一時ファイル。途中で抜けても残さない
+struct Probe(PathBuf);
+
+impl Probe {
+    fn write(p: &Paths, ext: &str, text: &str) -> Result<Self> {
+        let name = format!(".noth-config-check.{}.{ext}", std::process::id());
+        let probe = Self(p.home.join(name));
+        edit::write_atomic(&probe.0, text, Some(0o600))?;
+        Ok(probe)
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn problems(p: &Paths, text: &str) -> Problems {
     let mut out = Problems::default();
     // Config::load はファイルからしか読めないので、同じディレクトリに検証用の一時ファイルを置く
-    let probe = p.home.join(".noth-config-check.toml");
-    if let Err(e) = edit::write_atomic(&probe, text, Some(0o600)) {
-        out.hard.push(format!("{e:#}"));
-        return out;
-    }
+    let probe = match Probe::write(p, "toml", text) {
+        Ok(probe) => probe,
+        Err(e) => {
+            out.hard.push(format!("{e:#}"));
+            return out;
+        }
+    };
     let load = |env: &Path| {
         Config::load(Paths {
             home: p.home.clone(),
-            config: probe.clone(),
+            config: probe.0.clone(),
             env: env.to_path_buf(),
         })
     };
@@ -170,14 +194,11 @@ fn problems(p: &Paths, text: &str) -> Problems {
                     env = next;
                 }
             }
-            let probe_env = p.home.join(".noth-config-check.env");
-            if edit::write_atomic(&probe_env, &env, Some(0o600)).is_ok() {
-                loaded = load(&probe_env);
-                let _ = std::fs::remove_file(&probe_env);
+            if let Ok(probe_env) = Probe::write(p, "env", &env) {
+                loaded = load(&probe_env.0);
             }
         }
     }
-    let _ = std::fs::remove_file(&probe);
     match loaded {
         Ok(c) => {
             if let Err(e) = crate::registry().build(&c) {
@@ -221,4 +242,92 @@ fn write_config_checked(p: &Paths, before: &str, after: &str) -> Result<()> {
         eprintln!("警告: {line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("noth-config-cmd-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("data")).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            noth_core::config::template_config(),
+        )
+        .unwrap();
+        home
+    }
+
+    fn set(key: &str, value: &str) -> ConfigCmd {
+        ConfigCmd::Set {
+            key: key.into(),
+            value: value.into(),
+            string: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_env_is_not_overwritten() {
+        let home = temp_home("unreadable");
+        let config = home.join("config.toml");
+        let env = home.join(".env");
+        let broken = b"A=1\nB=\xff\n";
+        fs::write(&env, broken).unwrap();
+        assert!(run(Some(&config), set("C", "2")).await.is_err());
+        assert!(
+            run(Some(&config), ConfigCmd::Unset { key: "A".into() })
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&env).unwrap(), broken);
+
+        fs::remove_file(&env).unwrap();
+        run(Some(&config), set("C", "2")).await.unwrap();
+        assert_eq!(fs::read_to_string(&env).unwrap(), "C=2\n");
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn concurrent_edits_are_all_kept() {
+        let home = temp_home("concurrent");
+        let config = home.join("config.toml");
+        // 常駐の lock が取られていても編集できる
+        let _running = crate::cli::lock::acquire(&home.join("data/noth.lock")).unwrap();
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let config = &config;
+                s.spawn(move || {
+                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(run(Some(config), set(&format!("KEY_{i}"), "v")))
+                        .unwrap();
+                    rt.block_on(run(Some(config), set(&format!("extra.key_{i}"), "1")))
+                        .unwrap();
+                });
+            }
+            s.spawn(|| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let cmd =
+                    crate::cli::module::set_enabled(Some(&config), "tool-shell", false, false);
+                rt.block_on(cmd).unwrap();
+            });
+        });
+        let env = fs::read_to_string(home.join(".env")).unwrap();
+        let doc = edit::parse_doc(&config).unwrap();
+        for i in 0..4 {
+            assert!(env.contains(&format!("KEY_{i}=v\n")), "{env}");
+            assert!(doc["extra"].get(format!("key_{i}")).is_some(), "{doc}");
+        }
+        assert!(!edit::enabled_list(&doc).contains(&"tool-shell".to_string()));
+        let left: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".noth-config-check") || n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        fs::remove_dir_all(&home).unwrap();
+    }
 }

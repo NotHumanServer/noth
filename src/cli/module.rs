@@ -71,6 +71,7 @@ pub async fn set_enabled(
         );
     }
     let p = paths(cfg)?;
+    let lock = edit::lock(&p)?;
     let mut doc = edit::parse_doc(&p.config)?;
     let changed = if enable {
         edit::enable_module(&mut doc, name)?
@@ -82,6 +83,7 @@ pub async fn set_enabled(
         return Ok(ExitCode::SUCCESS);
     }
     edit::write_atomic(&p.config, &doc.to_string(), None)?;
+    drop(lock);
     println!(
         "{name} を{}にしました",
         if enable { "有効" } else { "無効" }
