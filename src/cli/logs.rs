@@ -15,7 +15,8 @@ pub async fn run(cfg: Option<&Path>, follow: bool, lines: usize) -> Result<ExitC
         return Ok(ExitCode::from(1));
     };
 
-    let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+    let bytes = fs::read(&path)?;
+    let text = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = text.lines().collect();
     for line in &all[all.len().saturating_sub(lines)..] {
         println!("{line}");
@@ -24,7 +25,8 @@ pub async fn run(cfg: Option<&Path>, follow: bool, lines: usize) -> Result<ExitC
         return Ok(ExitCode::SUCCESS);
     }
 
-    let mut offset = text.len() as u64;
+    // 不正な UTF-8 を置き換えた文字列の長さだと実際より長くなり、ログが縮んだとみなして全行を出し直してしまう
+    let mut offset = bytes.len() as u64;
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // 日付が変わると新しいファイルに書かれる
