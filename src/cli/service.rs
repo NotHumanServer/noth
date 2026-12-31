@@ -368,7 +368,7 @@ pub async fn restart_if_installed(cfg: Option<&Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::timeout::installed_stop_timeout;
+    use super::timeout::{installed_stop_timeout, systemd_unit_path};
     use super::*;
 
     fn spec() -> UnitSpec {
@@ -429,6 +429,23 @@ mod tests {
         assert_eq!(installed_stop_timeout(&systemd_unit(&spec())), Some(630));
         assert_eq!(installed_stop_timeout(&launchd_plist(&spec())), Some(630));
         assert_eq!(installed_stop_timeout("[Service]\n"), None);
+    }
+
+    #[test]
+    fn systemd_unit_path_follows_xdg_config_home() {
+        let path = |xdg: Option<&str>| {
+            systemd_unit_path(xdg.map(PathBuf::from), Some(PathBuf::from("/home/u"))).unwrap()
+        };
+        assert_eq!(
+            path(Some("/xdg")),
+            PathBuf::from("/xdg/systemd/user/noth-noth.service")
+        );
+        let default = PathBuf::from("/home/u/.config/systemd/user/noth-noth.service");
+        for xdg in [None, Some(""), Some("relative")] {
+            assert_eq!(path(xdg), default, "{xdg:?}");
+        }
+        // 登録に使うラベルから service-manager が決めるファイル名と揃っている
+        assert_eq!(label().unwrap().to_script_name(), "noth-noth");
     }
 
     #[test]

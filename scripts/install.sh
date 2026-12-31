@@ -497,7 +497,12 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     UNIT_FILE="${NOTH_INSTALL_PLIST:-${HOME}/Library/LaunchAgents/${LABEL}.plist}"
     SERVICE_NAME="launchd"
 else
-    UNIT_FILE="${NOTH_INSTALL_PLIST:-${HOME}/.config/systemd/user/noth-noth.service}"
+    # `noth service install` が書き込む場所と同じ。XDG_CONFIG_HOME は絶対パスのときだけ使われる
+    case "${XDG_CONFIG_HOME:-}" in
+        /*) UNIT_FILE="${XDG_CONFIG_HOME}/systemd/user/noth-noth.service" ;;
+        *) UNIT_FILE="${HOME}/.config/systemd/user/noth-noth.service" ;;
+    esac
+    UNIT_FILE="${NOTH_INSTALL_PLIST:-${UNIT_FILE}}"
     SERVICE_NAME="systemd"
 fi
 

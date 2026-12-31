@@ -30,13 +30,28 @@ pub fn installed_stop_timeout(unit: &str) -> Option<u64> {
 }
 
 fn installed_unit_path() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())?);
-    Some(if cfg!(target_os = "macos") {
-        home.join("Library/LaunchAgents")
-            .join(format!("{LABEL}.plist"))
-    } else {
-        home.join(".config/systemd/user/noth-noth.service")
-    })
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        return Some(
+            home?
+                .join("Library/LaunchAgents")
+                .join(format!("{LABEL}.plist")),
+        );
+    }
+    systemd_unit_path(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), home)
+}
+
+/// service-manager が書き込む場所と同じ。`XDG_CONFIG_HOME` は絶対パスのときだけ使われる
+pub(super) fn systemd_unit_path(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let config = xdg_config_home
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| h.join(".config")))?;
+    Some(config.join("systemd/user/noth-noth.service"))
 }
 
 /// 停止タイムアウトは install 時に定義へ固定されるため、`worker.timeout_secs` を変えたあとは差が出る
