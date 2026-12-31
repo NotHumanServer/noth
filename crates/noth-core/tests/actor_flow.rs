@@ -489,7 +489,10 @@ impl Harness {
     }
 
     async fn setup(setup: Setup) -> Self {
-        let store = Store::open_memory().await.unwrap();
+        Self::setup_with_store(setup, Store::open_memory().await.unwrap()).await
+    }
+
+    async fn setup_with_store(setup: Setup, store: Store) -> Self {
         let channel = Arc::new(MockChannel::default());
         let router = Arc::new(MockRouter::default());
         let provider = Arc::new(MockProvider::new());
@@ -3754,4 +3757,40 @@ async fn unfinished_expansion_holds_the_batch_without_blocking_the_actor() {
     ex.set_expanded([CATEGORY, RANDOM]).await;
     assert_eq!(h.process_next_job().await, "judge");
     assert_eq!(h.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn silent_runs_resume_after_a_join_whose_run_could_not_be_read() {
+    let dir = temp_home();
+    let path = dir.join("noth.db");
+    let mut h = Harness::setup_with_store(
+        Setup {
+            worker: true,
+            ..Setup::default()
+        },
+        Store::open(&path).await.unwrap(),
+    )
+    .await;
+    h.router.set(supplement_answers());
+    h.say(GENERAL, "プランは月 $10 らしい").await;
+    let job = tokio::time::timeout(Duration::from_secs(5), h.jobs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let rename = async |sql: &'static str| {
+        sqlx::query(sql).execute(&db).await.unwrap();
+    };
+    rename("ALTER TABLE worker_runs RENAME TO broken").await;
+    assert!(h.actor.handle(job).await.is_err());
+    rename("ALTER TABLE broken RENAME TO worker_runs").await;
+
+    h.router.set(correction_answers());
+    h.say(GENERAL, "それは違うよ").await;
+    let worker = h.worker.clone();
+    wait_until(|| worker.started() == 2).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

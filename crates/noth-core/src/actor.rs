@@ -288,8 +288,9 @@ pub struct Actor {
     in_flight: usize,
     /// 片付けが消さないよう、fork から Join までの run を覚える
     active_runs: HashSet<String>,
-    /// 黙った Worker が finished になってから Join を処理するまでの間も、同じチャンネルで重ねて起動しないため。再起動では restore が全 run を中止するので持ち越さない
-    silent_pending: HashSet<ChannelId>,
+    /// 黙った Worker が finished になってから Join を処理するまでの間も、同じチャンネルで重ねて起動しないため。再起動では restore が全 run を中止するので持ち越さない。
+    /// 値は起動したチャンネル。DB を読めなくても片付けられるよう run_id で引く
+    silent_pending: HashMap<String, ChannelId>,
     /// キューに積んだ Compact が対象とするアイドル期間(その時点の人間の最終発言の行 ID)
     compact_queued: Option<i64>,
     /// コンパクションを済ませたアイドル期間。新しい人間の発言が来るまで次を積まない
@@ -430,7 +431,7 @@ impl Actor {
             jobs,
             in_flight: 0,
             active_runs: HashSet::new(),
-            silent_pending: HashSet::new(),
+            silent_pending: HashMap::new(),
             compact_queued: None,
             compacted_for: None,
             channel_names: HashMap::new(),
@@ -689,7 +690,7 @@ impl Actor {
 
     /// そのチャンネルで、補足か訂正の Worker が動いているか
     async fn silent_run_active(&self, channel_id: ChannelId) -> Result<bool> {
-        if self.silent_pending.contains(&channel_id) {
+        if self.silent_pending.values().any(|c| *c == channel_id) {
             return Ok(true);
         }
         Ok(self
@@ -1071,7 +1072,8 @@ impl Actor {
             fork_message_id: self.store.max_message_id(guild).await?,
         };
         self.store.insert_worker_run(guild, &run).await?;
-        self.silent_pending.insert(batch.channel_id);
+        self.silent_pending
+            .insert(run.run_id.clone(), batch.channel_id);
         tracing::info!(run_id = %run.run_id, origin = origin.as_str(), "黙って Worker を起動します");
         let base = self.prompt(self.store.active_turns(guild).await?, Vec::new());
         self.fork(run, base, None, audience);
@@ -1222,14 +1224,12 @@ impl Actor {
     async fn handle_join(&mut self, run_id: &str) -> Result<()> {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.active_runs.remove(run_id);
+        self.silent_pending.remove(run_id);
         let guild = self.guild;
         let Some(run) = self.store.worker_run(run_id).await? else {
             tracing::warn!(run_id, "Join の run が見つかりません");
             return Ok(());
         };
-        if run.origin != Origin::Request {
-            self.silent_pending.remove(&run.channel_id);
-        }
         let memo = run.conclusion.clone().unwrap_or_default();
         let outcome = match run.status {
             RunStatus::Finished => Ok(memo.as_str()),
