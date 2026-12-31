@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use noth_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,20 @@ pub fn save(path: &Path, tokens: &StoredTokens) -> Result<()> {
 /// 二重に使わないための排他。排他作成したファイルをロックとみなす
 pub(super) struct FileLock {
     path: PathBuf,
+    /// ロックファイルに書く一意な値。古いとみなされて奪われたあとに、次の所有者のロックを消さないため
+    owner: String,
+}
+
+fn lock_owner() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// 更新リクエストのタイムアウト(`post_form`)より長くし、生きているプロセスのロックは奪わない
@@ -83,6 +98,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 impl FileLock {
     pub(super) async fn acquire(target: &Path) -> Result<Self> {
+        use std::io::Write;
+        let lock_err =
+            |e: std::io::Error| Error::Other(format!("Codex の認証ロックを作れません: {e}"));
         let mut name = target.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
         let path = target.with_file_name(name);
@@ -93,7 +111,14 @@ impl FileLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(mut f) => {
+                    let owner = lock_owner();
+                    if let Err(e) = f.write_all(owner.as_bytes()) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(lock_err(e));
+                    }
+                    return Ok(Self { path, owner });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // 保持側がクラッシュしたロックは mtime で見切って奪う
                     let stale = std::fs::metadata(&path)
@@ -106,9 +131,7 @@ impl FileLock {
                         continue;
                     }
                 }
-                Err(e) => {
-                    return Err(Error::Other(format!("Codex の認証ロックを作れません: {e}")));
-                }
+                Err(e) => return Err(lock_err(e)),
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Transport(
@@ -122,7 +145,9 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path).is_ok_and(|s| s == self.owner) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

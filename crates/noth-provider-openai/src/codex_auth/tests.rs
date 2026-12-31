@@ -261,3 +261,19 @@ async fn truncated_success_body_is_a_transport_error() {
     let got = post_json(&client, &url, &json!({})).await;
     assert!(matches!(got, Ok((400, _))), "{got:?}");
 }
+
+#[tokio::test]
+async fn released_lock_does_not_remove_a_successor() {
+    let dir = temp_dir("lock-owner");
+    let target = dir.join("codex-auth.json");
+    let lock_path = dir.join("codex-auth.json.lock");
+    let late = FileLock::acquire(&target).await.unwrap();
+    // late が古いとみなされて奪われ、別の所有者が取り直した状態
+    std::fs::remove_file(&lock_path).unwrap();
+    let successor = FileLock::acquire(&target).await.unwrap();
+    drop(late);
+    assert!(lock_path.exists());
+    drop(successor);
+    assert!(!lock_path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
