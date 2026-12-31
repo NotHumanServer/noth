@@ -30,6 +30,14 @@ fn spec_name_is_shell() {
     assert_eq!(spec.input_schema["required"], json!(["command"]));
 }
 
+/// グループを抜けたプロセスは止められないので、「すべて終了する」とモデルに伝えない
+#[test]
+fn spec_tells_that_detached_processes_survive() {
+    let description = shell().spec().description;
+    assert!(description.contains("setsid"), "{description}");
+    assert!(!description.contains("すべて終了"), "{description}");
+}
+
 #[tokio::test]
 async fn echo_runs_in_work_dir() {
     let dir = scratch("echo");

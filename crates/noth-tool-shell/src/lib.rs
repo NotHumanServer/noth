@@ -48,7 +48,7 @@ impl Tool for ShellTool {
                 "作業ディレクトリでシェルコマンド(sh -c)を実行し、終了コード・標準エラー・標準出力を返す。\
                  ファイルの作成・編集、プログラムの実行、テストの実行に使う。\
                  標準入力は使えない。timeout_secs を超えるとプロセスは強制終了される(既定 {DEFAULT_TIMEOUT_SECS} 秒、最大 {MAX_TIMEOUT_SECS} 秒)。\
-                 コマンドが終了すると、& で起動した背景プロセスも含めてすべて終了させられる(常駐はできない)。\
+                 コマンドが終了すると、& で起動した背景プロセスも終了させられる。setsid などで切り離したプロセスは止められず残るので、切り離さない。\
                  出力は各ストリームの先頭と末尾だけを残し、長い中間は省略される。"
             ),
             input_schema: json!({
@@ -94,7 +94,7 @@ impl Tool for ShellTool {
             Some(w) => cmd.env("NOTH_WORKSPACE", w),
             None => cmd.env_remove("NOTH_WORKSPACE"),
         };
-        // 孫プロセスまでまとめて止めるため、専用のプロセスグループで動かす
+        // 孫プロセスまでまとめて止めるため、専用のプロセスグループで動かす(setsid などでグループを抜けた子には届かない)
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd
@@ -142,7 +142,7 @@ impl Tool for ShellTool {
     }
 }
 
-/// drop でプロセスグループ全体に SIGKILL を送る。呼び出しが途中で捨てられた場合にも孫プロセスを残さない
+/// drop でプロセスグループ全体に SIGKILL を送る。呼び出しが途中で捨てられた場合にも、グループ内の孫プロセスを残さない
 struct GroupKiller(u32);
 
 impl Drop for GroupKiller {
