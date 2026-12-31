@@ -38,15 +38,46 @@ pub fn env_value(value: &str) -> Result<String> {
     }
 }
 
+/// 値の後ろのコメント(直前の空白を含む)。無ければ空。区切りは core の `.env` パーサに合わせる
+fn trailing_comment(line: &str) -> &str {
+    let value = line.split_once('=').map_or("", |(_, v)| v.trim());
+    match value.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let after = value[1..].split_once(q).map_or("", |(_, a)| a);
+            if after.trim_start().starts_with('#') {
+                after
+            } else {
+                ""
+            }
+        }
+        _ => value
+            .find(" #")
+            .map_or("", |i| &value[value[..i].trim_end().len()..]),
+    }
+}
+
+/// 引用符のない値の後ろでは、空白の直後の `#` だけがコメントになる
+fn with_comment(value: &str, comment: &str) -> String {
+    if comment.is_empty() {
+        return value.to_string();
+    }
+    // 空のまま続けると、コメントが値として読まれる
+    let value = if value.is_empty() { "\"\"" } else { value };
+    let hash = comment.trim_start();
+    let space = &comment[..comment.len() - hash.len()];
+    let sep = if space.ends_with(' ') { "" } else { " " };
+    format!("{value}{space}{sep}{hash}")
+}
+
 pub fn env_set(text: &str, key: &str, value: &str) -> Result<String> {
-    let new_line = format!("{key}={}", env_value(value)?);
+    let value = env_value(value)?;
     let mut out = String::new();
     let mut replaced = false;
     for line in text.split_inclusive('\n') {
         if env_line_key(line) == Some(key) {
             if !replaced {
-                out.push_str(&new_line);
-                out.push('\n');
+                let value = with_comment(&value, trailing_comment(line));
+                out.push_str(&format!("{key}={value}\n"));
                 replaced = true;
             }
         } else {
@@ -57,8 +88,7 @@ pub fn env_set(text: &str, key: &str, value: &str) -> Result<String> {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&new_line);
-        out.push('\n');
+        out.push_str(&format!("{key}={value}\n"));
     }
     Ok(out)
 }

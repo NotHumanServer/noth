@@ -299,6 +299,30 @@ fn comment_before_a_comma_or_without_a_trailing_comma_is_kept() {
 }
 
 #[test]
+fn env_set_keeps_trailing_comment() {
+    for (line, value, want) in [
+        ("A=old  # 説明", "new", "A=new  # 説明"),
+        ("A=\"o #1\" # 説明", "new", "A=new # 説明"),
+        ("A='o #1'", "new", "A=new"),
+        ("A=\"o #1\"", "new", "A=new"),
+        ("A=old # 説明", "n #2", "A=\"n #2\" # 説明"),
+        // 引用符のない値では、空白の直後の # だけがコメントになる
+        ("A=o#1", "new", "A=new"),
+        ("A=\"old\"#c", "new", "A=new #c"),
+        ("A=\"old\"\t#c", "new", "A=new\t #c"),
+        // 値が空だと、引用符なしでは後ろの # まで値として読まれる
+        ("A=old # 説明", "", "A=\"\" # 説明"),
+        ("A= # 値", "new", "A=new"),
+    ] {
+        assert_eq!(
+            env_set(&format!("{line}\nB=1\n"), "A", value).unwrap(),
+            format!("{want}\nB=1\n"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn env_set_replaces_or_appends() {
     let text = "# c\nA=\nB=old\n# C=x\n";
     assert_eq!(
