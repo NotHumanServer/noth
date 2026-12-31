@@ -15,7 +15,34 @@ pub struct PromptRequest {
     pub at: Timestamp,
 }
 
+/// usage を記録した Layer 3 のターン
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasuredTurn {
+    pub turn_id: i64,
+    pub input_tokens: u64,
+    pub at: Timestamp,
+}
+
 impl Store {
+    /// `last_usage` と同じ行を、圧縮より前の値かを見分けられるようターンの ID と時刻つきで返す
+    pub async fn last_measured_turn(&self, guild: GuildId) -> Result<Option<MeasuredTurn>> {
+        let row = sqlx::query(
+            "SELECT id, input_tokens, created_at FROM active_log
+             WHERE guild_id = ? AND output_tokens IS NOT NULL ORDER BY id DESC LIMIT 1",
+        )
+        .bind(guild as i64)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| -> Result<MeasuredTurn> {
+            Ok(MeasuredTurn {
+                turn_id: r.try_get("id")?,
+                input_tokens: r.try_get::<i64, _>("input_tokens")? as u64,
+                at: ts(r.try_get("created_at")?),
+            })
+        })
+        .transpose()
+    }
+
     /// main か Join の直近のリクエスト。`active_log` の usage は書き込みを区別しないので、課金記録から読む
     pub async fn last_prompt_request(&self, guild: GuildId) -> Result<Option<PromptRequest>> {
         let row = sqlx::query(

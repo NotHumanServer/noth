@@ -420,7 +420,7 @@ Noth の話をしているが返事を求められていない発言に、絵文
 2. 対象範囲を三人称の客観的なエピソード要約に変換し、Layer 2 に統合する。各エピソードの先頭には `[エピソード MM/DD HH:MM]` の見出しを付け、上限を超えたときに古いものから削る単位にする。残す側の先頭が assistant のターンになる場合は、切る位置を後ろへずらす。要約の生成には Layer 1(Profile)を入れず、Worker の節(Ack と Goal、Worker に頼めること)を除いた Layer 0 の規約だけを与える。キャラクターの口調が要約に混ざり、main の文体を乱すのを防ぐため
 3. Layer 3 から対象範囲を取り除く。新しい Layer 2 を SQLite に保存する。Layer 2 が `digest_max_chars` を超えたら古いエピソードから削除する
 
-**緊急トリガー**: アイドルにならないまま直近のレスポンスの `usage.input_tokens`(tools + Layer 0〜4 の合計)が `[context] prompt_hard_limit_tokens` を超えた場合。
+**緊急トリガー**: アイドルにならないまま直近のレスポンスの `usage.input_tokens`(tools + Layer 0〜4 の合計)が `[context] prompt_hard_limit_tokens` を超えた場合。Layer 3 を縮めたあとは、次に main が応答して新しい `usage` が入るまで判定しない(縮める前の値で圧縮を繰り返さないため)。
 
 1. 古い TopicChunk から順に、そのチャンクに属する Layer 3 のターンを要約して Layer 2 へ退避する。チャンク境界(`is_topic_shift` で切った位置)で切るため話題の分断は起きない
 2. このときのキャッシュ無効化は許容する。キャッシュの維持より、上限超過の回避を優先するため

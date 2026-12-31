@@ -3794,3 +3794,38 @@ async fn silent_runs_resume_after_a_join_whose_run_could_not_be_read() {
     wait_until(|| worker.started() == 2).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hard_limit_acts_once_per_measured_usage() {
+    for compactor in [true, false] {
+        let mut h = Harness::setup(Setup {
+            hard_limit: 100,
+            worker: true,
+            compactor,
+            ..Setup::default()
+        })
+        .await;
+        *h.provider.input_tokens.lock().unwrap() = 1_000;
+        *h.worker.conclusion.lock().unwrap() = Some("正しかった\n補足の要否: 不要".into());
+        h.router.set(answers("reply_only", 0.0, 0.0));
+        h.say(GENERAL, "話題A-1").await;
+        h.say(GENERAL, "話題A-2").await;
+        let removed = |turns: &[Turn]| !turns.iter().any(|t| t.text.contains("話題A-1"));
+        assert!(removed(&h.store.active_turns(GUILD).await.unwrap()));
+
+        // main が応答していないので usage は縮める前のまま。結論メモを残すだけの Join では縮めない
+        h.router.set(supplement_answers());
+        h.say(GENERAL, "Rust 2024 edition は最近出た").await;
+        assert_eq!(h.process_next_job().await, "join");
+        let turns = h.store.active_turns(GUILD).await.unwrap();
+        assert!(turns.iter().any(|t| t.text.contains("話題A-2")));
+        let calls = h.compactor.calls.lock().unwrap().len();
+        assert_eq!(calls, usize::from(compactor));
+
+        // 新しい応答の usage がまだ上限を超えていれば、また縮める
+        h.router.set(answers("reply_only", 0.0, 0.0));
+        h.say(GENERAL, "話題A-3").await;
+        let turns = h.store.active_turns(GUILD).await.unwrap();
+        assert!(!turns.iter().any(|t| t.text.contains("話題A-2")));
+    }
+}

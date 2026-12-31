@@ -295,6 +295,8 @@ pub struct Actor {
     compact_queued: Option<i64>,
     /// コンパクションを済ませたアイドル期間。新しい人間の発言が来るまで次を積まない
     compacted_for: Option<i64>,
+    /// 最後に Layer 3 を縮めたときの、usage を記録した最新のターン。その usage は縮める前の大きさなので、上限の判定に使わない
+    stale_usage: Option<i64>,
     harness_rules: String,
     /// Compactor に渡す規約。Worker の節を含めない(要約に Ack や Goal を書かせない)。Layer 1 も入れないので main とキャッシュは共有しない
     compactor_rules: String,
@@ -399,6 +401,11 @@ impl Actor {
                 .compactor_settings()
                 .map_or(FALLBACK_KEEP_RECENT_TURNS, |s| s.keep_recent_turns),
         };
+        let measured = store.last_measured_turn(guild).await?;
+        let compacted_at = store.last_compaction_at(guild).await?;
+        let stale_usage = measured
+            .filter(|m| compacted_at.is_some_and(|at| at >= m.at))
+            .map(|m| m.turn_id);
         Ok(Self {
             harness_rules: layers::harness_rules(
                 worker.is_some(),
@@ -434,6 +441,7 @@ impl Actor {
             silent_pending: HashMap::new(),
             compact_queued: None,
             compacted_for: None,
+            stale_usage,
             channel_names: HashMap::new(),
             conversations: HashMap::new(),
             error_posted: HashMap::new(),
@@ -1732,11 +1740,22 @@ impl Actor {
             .replace_with_digest(self.guild, &digest, turn_ids, compacted_chunks)
             .await?;
         self.digest = digest;
+        self.mark_usage_stale().await?;
         // キャッシュはコンパクションで切れるので、この機会に Layer 1.5 も読み直す
         self.memory = memory::layer_text(
             &memory::read(&self.config.paths.memory_file()),
             self.config.memory.memory_max_chars,
         );
+        Ok(())
+    }
+
+    /// Layer 3 を縮めた直後に呼ぶ
+    async fn mark_usage_stale(&mut self) -> Result<()> {
+        self.stale_usage = self
+            .store
+            .last_measured_turn(self.guild)
+            .await?
+            .map(|m| m.turn_id);
         Ok(())
     }
 
@@ -1888,9 +1907,10 @@ impl Actor {
     async fn enforce_hard_limit(&mut self, current_chunk_id: i64) -> Result<()> {
         let over = self
             .store
-            .last_usage(self.guild)
+            .last_measured_turn(self.guild)
             .await?
-            .is_some_and(|u| u.input_tokens > self.config.context.prompt_hard_limit_tokens);
+            .filter(|m| self.stale_usage != Some(m.turn_id))
+            .is_some_and(|m| m.input_tokens > self.config.context.prompt_hard_limit_tokens);
         if !over {
             return Ok(());
         }
@@ -1957,7 +1977,8 @@ impl Actor {
             turns = ids.len(),
             "Layer 3 がハード上限を超えたため古いターンを破棄します"
         );
-        self.store.remove_turns(&ids).await
+        self.store.remove_turns(&ids).await?;
+        self.mark_usage_stale().await
     }
 
     fn spawn_typing(&self, channel_id: ChannelId) -> tokio::task::JoinHandle<()> {
