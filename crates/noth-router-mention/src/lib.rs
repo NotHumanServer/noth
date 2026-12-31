@@ -12,6 +12,8 @@ use noth_core::{Error, Result};
 use serde_json::Value;
 
 const DEFAULT_TOPIC_GAP_MINS: i64 = 30;
+/// 1 年。秒に直すときの桁あふれを防ぐ
+const MAX_TOPIC_GAP_MINS: i64 = 365 * 24 * 60;
 
 pub fn register(reg: &mut Registry) {
     reg.register_router("router-mention", factory);
@@ -33,16 +35,25 @@ fn factory(ctx: &ModuleCtx) -> Result<Arc<dyn Router>> {
             })
             .collect::<Result<Vec<_>>>()?,
     };
-    let topic_gap_mins = match ctx.section.get("topic_gap_mins") {
-        None => DEFAULT_TOPIC_GAP_MINS,
-        Some(v) => v.as_integer().ok_or_else(|| {
-            Error::Config("router-mention.topic_gap_mins は整数で指定してください".into())
-        })?,
-    };
     Ok(Arc::new(MentionRouter {
         keywords,
-        topic_gap_mins,
+        topic_gap_mins: topic_gap_mins(&ctx.section)?,
     }))
+}
+
+fn topic_gap_mins(section: &toml::Value) -> Result<i64> {
+    let Some(v) = section.get("topic_gap_mins") else {
+        return Ok(DEFAULT_TOPIC_GAP_MINS);
+    };
+    let mins = v.as_integer().ok_or_else(|| {
+        Error::Config("router-mention.topic_gap_mins は整数で指定してください".into())
+    })?;
+    if !(1..=MAX_TOPIC_GAP_MINS).contains(&mins) {
+        return Err(Error::Config(format!(
+            "router-mention.topic_gap_mins は 1〜{MAX_TOPIC_GAP_MINS}: {mins}"
+        )));
+    }
+    Ok(mins)
 }
 
 pub struct MentionRouter {
@@ -335,6 +346,22 @@ mod tests {
             .await,
             0.0
         );
+    }
+
+    #[test]
+    fn topic_gap_is_validated() {
+        let parse = |s: &str| topic_gap_mins(&toml::Value::Table(s.parse().unwrap()));
+        assert_eq!(parse("").unwrap(), DEFAULT_TOPIC_GAP_MINS);
+        for ok in [1, MAX_TOPIC_GAP_MINS] {
+            assert_eq!(parse(&format!("topic_gap_mins = {ok}")).unwrap(), ok);
+        }
+        for bad in [0, -1, MAX_TOPIC_GAP_MINS + 1, i64::MAX] {
+            let err = parse(&format!("topic_gap_mins = {bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("topic_gap_mins"), "{err}");
+        }
+        assert!(parse("topic_gap_mins = \"30\"").is_err());
     }
 
     #[tokio::test]
