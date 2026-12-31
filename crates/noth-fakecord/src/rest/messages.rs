@@ -98,8 +98,8 @@ pub async fn create_message(
     Path(channel_id): Path<Id>,
     Json(body): Json<Value>,
 ) -> Response {
+    let mut world = state.world();
     {
-        let world = state.world();
         if !world.channels.contains_key(&channel_id) {
             return discord_error(StatusCode::NOT_FOUND, 10003, "Unknown Channel");
         }
@@ -135,8 +135,6 @@ pub async fn create_message(
     } else {
         0u8
     };
-
-    let mut world = state.world();
     let bot_user_id = world.bot_user_id;
     let msg_id = world.alloc_id();
     let timestamp = crate::state::now_rfc3339();
@@ -172,7 +170,6 @@ pub async fn create_message(
 
     let rest_json = world.message_to_discord_json(world.messages.get(&msg_id).unwrap(), false);
     let gateway_json = world.message_to_discord_json(world.messages.get(&msg_id).unwrap(), true);
-    drop(world);
 
     state.publish("MESSAGE_CREATE", gateway_json);
     (StatusCode::OK, Json(rest_json)).into_response()
@@ -211,8 +208,8 @@ pub async fn edit_message(
     Path((channel_id, message_id)): Path<(Id, Id)>,
     Json(body): Json<Value>,
 ) -> Response {
+    let mut world = state.world();
     {
-        let world = state.world();
         if !world.channels.contains_key(&channel_id) {
             return discord_error(StatusCode::NOT_FOUND, 10003, "Unknown Channel");
         }
@@ -236,8 +233,6 @@ pub async fn edit_message(
         return discord_error(StatusCode::BAD_REQUEST, 50035, "Invalid Form Body");
     }
     let components_opt = body.get("components").and_then(|v| v.as_array()).cloned();
-
-    let mut world = state.world();
     if let Some(msg) = world.messages.get_mut(&message_id) {
         if let Some(content) = &content_opt {
             msg.content = content.clone();
@@ -258,7 +253,6 @@ pub async fn edit_message(
     let rest_json = world.message_to_discord_json(world.messages.get(&message_id).unwrap(), false);
     let gateway_json =
         world.message_to_discord_json(world.messages.get(&message_id).unwrap(), true);
-    drop(world);
 
     state.publish("MESSAGE_UPDATE", gateway_json);
     (StatusCode::OK, Json(rest_json)).into_response()

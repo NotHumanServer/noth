@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::{AppState, BotActionKind, Id, InteractionState, Message};
+use crate::state::{AppState, BotActionKind, Id, InteractionState, Message, World};
 
 /// interaction の応答が作るメッセージの type。スラッシュコマンドへの応答は 20(CHAT_INPUT_COMMAND)、
 /// それ以外(コンポーネント操作など)は 0
@@ -14,6 +14,18 @@ fn response_message_kind(interaction_kind: u8) -> u8 {
         20
     } else {
         0
+    }
+}
+
+/// interaction の後にチャンネルが消えていたら 404。消えたチャンネルにメッセージを作らないため
+fn require_channel(world: &World, channel_id: Id) -> Result<(), (StatusCode, Json<Value>)> {
+    if world.channels.contains_key(&channel_id) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"code": 10003, "message": "Unknown Channel"})),
+        ))
     }
 }
 
@@ -69,9 +81,9 @@ pub async fn interaction_callback(
     Path((interaction_id, token)): Path<(Id, String)>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    let mut w = state.world();
     // 事前検証
     {
-        let w = state.world();
         match w.interactions.get(&interaction_id) {
             Some(i) if i.token == token => {}
             _ => {
@@ -115,7 +127,6 @@ pub async fn interaction_callback(
 
     // interaction の基本情報
     let (channel_id, app_id, clicked_message, response_kind) = {
-        let w = state.world();
         let i = w.interactions.get(&interaction_id).unwrap();
         (
             i.channel_id,
@@ -127,8 +138,8 @@ pub async fn interaction_callback(
 
     match rtype {
         4 | 5 => {
+            require_channel(&w, channel_id)?;
             let msg_id = {
-                let mut w = state.world();
                 let id = w.alloc_id();
                 let msg = Message {
                     id,
@@ -155,7 +166,6 @@ pub async fn interaction_callback(
             };
             // interaction を更新
             {
-                let mut w = state.world();
                 if let Some(i) = w.interactions.get_mut(&interaction_id) {
                     i.original_message_id = Some(msg_id);
                     i.state = if rtype == 5 {
@@ -173,7 +183,6 @@ pub async fn interaction_callback(
             }
         }
         6 => {
-            let mut w = state.world();
             if let Some(i) = w.interactions.get_mut(&interaction_id) {
                 i.state = InteractionState::Deferred;
             }
@@ -188,7 +197,6 @@ pub async fn interaction_callback(
             // 押されたメッセージを更新する
             if let Some(mid) = clicked_message {
                 {
-                    let mut w = state.world();
                     if let Some(msg) = w.messages.get_mut(&mid) {
                         if let Some(c) = data.get("content").and_then(Value::as_str) {
                             msg.content = c.to_string();
@@ -197,7 +205,8 @@ pub async fn interaction_callback(
                             msg.components = components.clone();
                         }
                         if let Some(f) = data.get("flags").and_then(Value::as_u64) {
-                            msg.flags = f;
+                            // ephemeral かどうかは作ったときに決まり、編集では変わらない
+                            msg.flags = f | (msg.flags & crate::state::MESSAGE_FLAG_EPHEMERAL);
                         }
                         msg.edited_timestamp = Some(crate::state::now_rfc3339());
                         let msg_clone = msg.clone();
@@ -209,7 +218,6 @@ pub async fn interaction_callback(
                     }
                 }
                 {
-                    let mut w = state.world();
                     if let Some(i) = w.interactions.get_mut(&interaction_id) {
                         i.state = InteractionState::Responded;
                     }
@@ -221,7 +229,6 @@ pub async fn interaction_callback(
                     });
                 }
             } else {
-                let mut w = state.world();
                 if let Some(i) = w.interactions.get_mut(&interaction_id) {
                     i.state = InteractionState::Responded;
                 }
@@ -308,7 +315,8 @@ pub async fn edit_original_response(
                 msg.components = comps;
             }
             if let Some(f) = body.get("flags").and_then(Value::as_u64) {
-                msg.flags = f;
+                // ephemeral かどうかは作ったときに決まり、編集では変わらない
+                msg.flags = f | (msg.flags & crate::state::MESSAGE_FLAG_EPHEMERAL);
             }
             msg.edited_timestamp = Some(crate::state::now_rfc3339());
             msg.clone()
@@ -348,9 +356,9 @@ pub async fn create_followup(
     Query(_query): Query<FollowupQuery>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut w = state.world();
     // interaction を探す
     let interaction_id = {
-        let w = state.world();
         let mut found = None;
         for (id, i) in &w.interactions {
             if i.token == token {
@@ -371,7 +379,6 @@ pub async fn create_followup(
     };
 
     let (channel_id, app_id, response_kind) = {
-        let w = state.world();
         let i = w.interactions.get(&interaction_id).unwrap();
         (
             i.channel_id,
@@ -379,6 +386,8 @@ pub async fn create_followup(
             response_message_kind(i.kind),
         )
     };
+
+    require_channel(&w, channel_id)?;
 
     let flags = body.get("flags").and_then(Value::as_u64).unwrap_or(0);
     let ephemeral = flags & crate::state::MESSAGE_FLAG_EPHEMERAL != 0;
@@ -393,7 +402,6 @@ pub async fn create_followup(
         .unwrap_or_default();
 
     let rest_json = {
-        let mut w = state.world();
         let id = w.alloc_id();
         let msg = Message {
             id,
@@ -431,7 +439,7 @@ pub async fn create_followup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AppState, Interaction, World};
+    use crate::state::{AppState, Interaction};
     use axum::extract::{Path, Query, State};
 
     fn setup_interaction() -> (AppState, Id, Id, String) {
@@ -590,6 +598,49 @@ mod tests {
         let w = state.world();
         let ix = w.interactions.get(&interaction_id).unwrap();
         assert_eq!(ix.state, InteractionState::Responded);
+    }
+
+    /// ephemeral かどうかは作ったときに決まる。noth は V2 の flags だけで編集するが、それで公開にはならない
+    #[tokio::test]
+    async fn editing_flags_keeps_the_response_ephemeral() {
+        const V2: u64 = crate::state::MESSAGE_FLAG_COMPONENTS_V2;
+        const EPHEMERAL: u64 = crate::state::MESSAGE_FLAG_EPHEMERAL;
+        let (state, interaction_id, app_id, token) = setup_interaction();
+        let _ = interaction_callback(
+            State(state.clone()),
+            Path((interaction_id, token.clone())),
+            Json(json!({"type": 5, "data": {"flags": EPHEMERAL}})),
+        )
+        .await
+        .unwrap();
+        let mut rx = state.events.subscribe();
+        let edited = edit_original_response(
+            State(state.clone()),
+            Path((app_id, token)),
+            Json(json!({"flags": V2, "components": []})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.0["flags"], V2 | EPHEMERAL);
+        assert!(rx.try_recv().is_err(), "ephemeral の編集は配信しない");
+
+        // ボタンでの更新(type 7)でも同じ
+        let id: Id = edited.0["id"].as_str().unwrap().parse().unwrap();
+        {
+            let mut w = state.world();
+            let i = w.interactions.get_mut(&interaction_id).unwrap();
+            i.state = InteractionState::Pending;
+            i.message_id = Some(id);
+        }
+        let _ = interaction_callback(
+            State(state.clone()),
+            Path((interaction_id, "tok123".into())),
+            Json(json!({"type": 7, "data": {"flags": V2}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.world().messages[&id].flags, V2 | EPHEMERAL);
+        assert!(rx.try_recv().is_err());
     }
 
     /// type 6(遅延更新)で受けたコンポーネント操作の @original は、押されたメッセージを指す

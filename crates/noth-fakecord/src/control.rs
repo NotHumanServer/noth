@@ -490,24 +490,20 @@ fn parse_mentions(content: &str, world: &World) -> (String, Vec<Id>) {
 
 /// `POST /_fake/send`
 pub async fn send(State(state): State<AppState>, Json(req): Json<SendRequest>) -> HandlerResult {
+    let mut w = state.world();
     if req.content.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "content が空です"));
     }
-    let channel_id = {
-        let w = state.world();
-        match find_channel_id(&w, &req.channel) {
-            Some(id) => id,
-            None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
-        }
+    let channel_id = match find_channel_id(&w, &req.channel) {
+        Some(id) => id,
+        None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
     };
     {
-        let w = state.world();
         if w.channels.get(&channel_id).map(|c| c.kind) == Some(CHANNEL_CATEGORY) {
             return Err(err(StatusCode::BAD_REQUEST, "カテゴリには発言できません"));
         }
     }
     let user_id = {
-        let w = state.world();
         let name = req.as_user.as_deref().unwrap_or("kurazu");
         match find_user_id(&w, name) {
             Some(id) => id,
@@ -517,7 +513,6 @@ pub async fn send(State(state): State<AppState>, Json(req): Json<SendRequest>) -
 
     // reply_to の検証
     let reply_to_msg = if let Some(rid) = req.reply_to {
-        let w = state.world();
         let msg = w.messages.get(&rid);
         match msg {
             Some(m) if m.channel_id == channel_id => Some((rid, m.author_id)),
@@ -532,13 +527,9 @@ pub async fn send(State(state): State<AppState>, Json(req): Json<SendRequest>) -
         None
     };
 
-    let cursor = {
-        let w = state.world();
-        w.action_head()
-    };
+    let cursor = w.action_head();
 
     let (message_json, message_for_publish) = {
-        let mut w = state.world();
         let (content, mut mentions) = parse_mentions(&req.content, &w);
 
         // reply 先の作者を mentions に追加
@@ -594,19 +585,18 @@ pub async fn create_channel(
     State(state): State<AppState>,
     Json(req): Json<ChannelCreateRequest>,
 ) -> HandlerResult {
+    let mut w = state.world();
     let normalized = req.name.to_lowercase().replace(' ', "-");
     if normalized.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "name が空です"));
     }
 
     let parent_id = if let Some(p) = &req.parent {
-        let w = state.world();
         let id = match find_channel_id(&w, p) {
             Some(id) => id,
             None => return Err(err(StatusCode::NOT_FOUND, "親チャンネルが見つかりません")),
         };
         let kind = w.channels.get(&id).map(|c| c.kind).unwrap_or(0);
-        drop(w);
         if kind != CHANNEL_CATEGORY {
             return Err(err(
                 StatusCode::BAD_REQUEST,
@@ -619,7 +609,6 @@ pub async fn create_channel(
     };
 
     let position = {
-        let w = state.world();
         let max = w
             .channels
             .values()
@@ -631,7 +620,6 @@ pub async fn create_channel(
     };
 
     let channel_json = {
-        let mut w = state.world();
         let id = w.alloc_id();
         let guild_id = primary_guild_id(&w);
         let ch = Channel {
@@ -704,15 +692,12 @@ pub async fn create_thread(
     State(state): State<AppState>,
     Json(req): Json<ThreadCreateRequest>,
 ) -> HandlerResult {
-    let parent_id = {
-        let w = state.world();
-        match find_channel_id(&w, &req.channel) {
-            Some(id) => id,
-            None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
-        }
+    let mut w = state.world();
+    let parent_id = match find_channel_id(&w, &req.channel) {
+        Some(id) => id,
+        None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
     };
     {
-        let w = state.world();
         if w.channels.get(&parent_id).map(|c| c.kind) != Some(CHANNEL_TEXT) {
             return Err(err(
                 StatusCode::BAD_REQUEST,
@@ -721,7 +706,6 @@ pub async fn create_thread(
         }
     }
     let user_id = {
-        let w = state.world();
         let name = req.as_user.as_deref().unwrap_or("kurazu");
         match find_user_id(&w, name) {
             Some(id) => id,
@@ -731,7 +715,6 @@ pub async fn create_thread(
 
     // message_id 検証
     if let Some(mid) = req.message_id {
-        let w = state.world();
         let ok = w
             .messages
             .get(&mid)
@@ -739,6 +722,12 @@ pub async fn create_thread(
             .unwrap_or(false);
         if !ok {
             return Err(err(StatusCode::NOT_FOUND, "メッセージが見つかりません"));
+        }
+        if w.channels.contains_key(&mid) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "このメッセージのスレッドは既にあります",
+            ));
         }
     }
 
@@ -750,7 +739,6 @@ pub async fn create_thread(
     };
 
     let channel_json = {
-        let mut w = state.world();
         let id = if req.message_id.is_some() {
             w.last_id = w.last_id.max(thread_id.0);
             thread_id
@@ -847,16 +835,13 @@ pub async fn rename_channel(
     Path(channel): Path<String>,
     Json(req): Json<ChannelRenameRequest>,
 ) -> HandlerResult {
-    let channel_id = {
-        let w = state.world();
-        match find_channel_id(&w, &channel) {
-            Some(id) => id,
-            None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
-        }
+    let mut w = state.world();
+    let channel_id = match find_channel_id(&w, &channel) {
+        Some(id) => id,
+        None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
     };
 
     let (kind, new_name) = {
-        let w = state.world();
         let kind = w.channels.get(&channel_id).map(|c| c.kind).unwrap_or(0);
         let normalized = if kind == CHANNEL_CATEGORY {
             if req.name.is_empty() {
@@ -874,7 +859,6 @@ pub async fn rename_channel(
     };
 
     let channel_json = {
-        let mut w = state.world();
         if let Some(ch) = w.channels.get_mut(&channel_id) {
             ch.name = new_name;
         }
@@ -897,16 +881,13 @@ pub async fn delete_channel(
     State(state): State<AppState>,
     Path(channel): Path<String>,
 ) -> HandlerResult {
-    let channel_id = {
-        let w = state.world();
-        match find_channel_id(&w, &channel) {
-            Some(id) => id,
-            None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
-        }
+    let mut w = state.world();
+    let channel_id = match find_channel_id(&w, &channel) {
+        Some(id) => id,
+        None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
     };
 
     let (kind, channel_json, guild_id, parent_id) = {
-        let w = state.world();
         let ch = match w.channels.get(&channel_id) {
             Some(c) => c.clone(),
             None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
@@ -919,7 +900,6 @@ pub async fn delete_channel(
         CHANNEL_TEXT => {
             // 配下スレッドを先に消す
             let threads: Vec<Id> = {
-                let w = state.world();
                 w.channels
                     .values()
                     .filter(|c| c.kind == CHANNEL_PUBLIC_THREAD && c.parent_id == Some(channel_id))
@@ -928,7 +908,6 @@ pub async fn delete_channel(
             };
             for tid in &threads {
                 let (tg, tp) = {
-                    let w = state.world();
                     let ch = w.channels.get(tid).unwrap();
                     (ch.guild_id, ch.parent_id)
                 };
@@ -944,7 +923,6 @@ pub async fn delete_channel(
             }
             // 削除
             {
-                let mut w = state.world();
                 for tid in &threads {
                     w.channels.remove(tid);
                     w.messages.retain(|_, m| m.channel_id != *tid);
@@ -957,7 +935,6 @@ pub async fn delete_channel(
         CHANNEL_CATEGORY => {
             // 子チャンネルの parent_id を null に
             let children: Vec<Id> = {
-                let w = state.world();
                 w.channels
                     .values()
                     .filter(|c| c.parent_id == Some(channel_id))
@@ -966,7 +943,6 @@ pub async fn delete_channel(
             };
             for cid in &children {
                 let cj = {
-                    let mut w = state.world();
                     if let Some(ch) = w.channels.get_mut(cid) {
                         ch.parent_id = None;
                     }
@@ -976,7 +952,6 @@ pub async fn delete_channel(
                 state.publish("CHANNEL_UPDATE", cj);
             }
             {
-                let mut w = state.world();
                 w.channels.remove(&channel_id);
             }
             state.publish("CHANNEL_DELETE", channel_json.clone());
@@ -992,7 +967,6 @@ pub async fn delete_channel(
                 }),
             );
             {
-                let mut w = state.world();
                 w.channels.remove(&channel_id);
                 w.messages.retain(|_, m| m.channel_id != channel_id);
             }
@@ -1283,19 +1257,16 @@ pub async fn click(State(state): State<AppState>, Json(req): Json<ClickRequest>)
 
 /// `POST /_fake/react`
 pub async fn react(State(state): State<AppState>, Json(req): Json<ReactRequest>) -> HandlerResult {
+    let mut w = state.world();
     let message_id = if let Some(mid) = req.message_id {
         mid
     } else {
         let cname = req.channel.as_deref().unwrap_or("general");
-        let cid = {
-            let w = state.world();
-            match find_channel_id(&w, cname) {
-                Some(id) => id,
-                None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
-            }
+        let cid = match find_channel_id(&w, cname) {
+            Some(id) => id,
+            None => return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません")),
         };
         let found = {
-            let w = state.world();
             let mut result = None;
             for (mid, msg) in w.messages.iter().rev() {
                 if msg.channel_id == cid {
@@ -1313,14 +1284,12 @@ pub async fn react(State(state): State<AppState>, Json(req): Json<ReactRequest>)
 
     // メッセージ存在確認
     {
-        let w = state.world();
         if !w.messages.contains_key(&message_id) {
             return Err(err(StatusCode::NOT_FOUND, "メッセージが見つかりません"));
         }
     }
 
     let user_id = {
-        let w = state.world();
         let name = req.as_user.as_deref().unwrap_or("kurazu");
         match find_user_id(&w, name) {
             Some(id) => id,
@@ -1329,15 +1298,16 @@ pub async fn react(State(state): State<AppState>, Json(req): Json<ReactRequest>)
     };
 
     let (channel_id, guild_id) = {
-        let w = state.world();
         let msg = w.messages.get(&message_id).unwrap();
-        let ch = w.channels.get(&msg.channel_id).unwrap();
+        // 以前の版が保存したスナップショットには、チャンネルの無いメッセージが残っていることがある
+        let Some(ch) = w.channels.get(&msg.channel_id) else {
+            return Err(err(StatusCode::NOT_FOUND, "チャンネルが見つかりません"));
+        };
         (msg.channel_id, ch.guild_id)
     };
 
     // Reaction 追加
     {
-        let mut w = state.world();
         let msg = w.messages.get_mut(&message_id).unwrap();
         if let Some(r) = msg.reactions.iter_mut().find(|r| r.emoji == req.emoji) {
             if !r.user_ids.contains(&user_id) {
@@ -1372,12 +1342,8 @@ pub async fn react(State(state): State<AppState>, Json(req): Json<ReactRequest>)
         }),
     );
 
-    let cursor = {
-        let w = state.world();
-        w.action_head()
-    };
+    let cursor = w.action_head();
     {
-        let mut w = state.world();
         w.cursor_mark = cursor;
     }
 
@@ -1859,6 +1825,37 @@ mod tests {
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.name, "THREAD_CREATE");
         assert_eq!(ev.data["newly_created"], true);
+    }
+
+    /// 同じメッセージから作るスレッドの ID は同じなので、2 つ目を許すと元のスレッドを上書きしてしまう
+    #[tokio::test]
+    async fn second_thread_from_the_same_message_is_rejected() {
+        let st = state();
+        let sent = send(
+            State(st.clone()),
+            Json(SendRequest {
+                channel: "general".into(),
+                as_user: None,
+                content: "hi".into(),
+                reply_to: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Id = sent["message"]["id"].as_str().unwrap().parse().unwrap();
+        let mk = |name: &str| ThreadCreateRequest {
+            channel: "general".into(),
+            name: name.into(),
+            message_id: Some(id),
+            as_user: None,
+        };
+        let _ = create_thread(State(st.clone()), Json(mk("first")))
+            .await
+            .unwrap();
+        let res = create_thread(State(st.clone()), Json(mk("second"))).await;
+        assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(st.world().channels[&id].name, "first");
     }
 
     #[tokio::test]
