@@ -169,10 +169,13 @@ pub(crate) fn split_message(text: &str, limit: usize) -> Vec<String> {
         }
         s.push_str(&chunk);
         for line in chunk.lines() {
-            if let Some(rest) = line.trim_start().strip_prefix("```") {
+            // Discord は行の途中の ``` でも開閉するので、1行の中で閉じる ```x=1``` も数える
+            let mut after_fences = line.split("```").skip(1).peekable();
+            while let Some(rest) = after_fences.next() {
                 open = match open {
                     Some(_) => None,
-                    None => Some(rest.trim().chars().take(FENCE_LANG_MAX).collect()),
+                    None if after_fences.peek().is_some() => Some(String::new()),
+                    None => Some(fence_lang(rest)),
                 };
             }
         }
@@ -182,6 +185,17 @@ pub(crate) fn split_message(text: &str, limit: usize) -> Vec<String> {
         out.push(s);
     }
     out
+}
+
+/// 開きフェンスに続く行末までの文字列から言語名を取り出す。言語名に使えない文字があれば、コードの1行目とみなす
+fn fence_lang(rest: &str) -> String {
+    let lang = rest.trim();
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '#' | '.' | '_');
+    if lang.chars().all(valid) {
+        lang.chars().take(FENCE_LANG_MAX).collect()
+    } else {
+        String::new()
+    }
 }
 
 fn split_plain(text: &str, limit: usize) -> Vec<String> {
@@ -203,13 +217,24 @@ fn split_plain(text: &str, limit: usize) -> Vec<String> {
                 rest = &rest[i + 1..];
             }
             None => {
-                chunks.push(window.to_string());
-                rest = &rest[window_end..];
+                let end = wrapped_url_start(rest, window_end).unwrap_or(window_end);
+                chunks.push(rest[..end].to_string());
+                rest = &rest[end..];
             }
         }
     }
     chunks.retain(|c| !c.trim().is_empty());
     chunks
+}
+
+/// `end` が `<URL>` の途中なら `<` の位置。途中で切ると、どちらの投稿でもリンクが壊れる。
+/// URL が先頭にあるときは手前で切っても進まない(1投稿に収まらない)ので None
+fn wrapped_url_start(text: &str, end: usize) -> Option<usize> {
+    let start = text[..end].rfind('<').filter(|&i| i > 0)?;
+    let url = &text[start..];
+    let len = url.find(|c: char| c == '>' || c.is_whitespace())?;
+    let is_url = url.starts_with("<http://") || url.starts_with("<https://");
+    (is_url && url[len..].starts_with('>') && start + len >= end).then_some(start)
 }
 
 const BOT_NAME_LIMIT: usize = 32;

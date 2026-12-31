@@ -249,3 +249,70 @@ fn text_without_code_is_split_as_before() {
     let chunks = split_message(&text, MESSAGE_LIMIT);
     assert_eq!(chunks[0].chars().count(), MESSAGE_LIMIT);
 }
+
+#[test]
+fn code_block_closed_on_one_line_is_not_reopened() {
+    for block in ["```x=1```", "結果は ```x=1``` です", "```\nx=1```"] {
+        let text = format!("{block}\n{}\n{}", "a".repeat(80), "b".repeat(80));
+        let chunks = split_message(&text, 132);
+        assert_eq!(
+            chunks,
+            vec![format!("{block}\n{}", "a".repeat(80)), "b".repeat(80)],
+        );
+    }
+}
+
+#[test]
+fn fence_opened_after_a_one_line_block_is_still_reopened() {
+    let text = format!(
+        "```x=1``` 次は ```rust\n{}\n{}\n```",
+        "a".repeat(70),
+        "b".repeat(70)
+    );
+    let chunks = split_message(&text, 132);
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    assert!(chunks[0].ends_with("\n```"));
+    assert_eq!(chunks[1], format!("```rust\n{}\n```", "b".repeat(70)));
+}
+
+#[test]
+fn code_on_the_opening_fence_line_is_not_taken_as_a_language() {
+    let text = format!("```let x = 1;\n{}\n{}\n```", "a".repeat(80), "b".repeat(80));
+    let chunks = split_message(&text, 132);
+    assert_eq!(chunks[1], format!("```\n{}\n```", "b".repeat(80)));
+}
+
+#[test]
+fn split_does_not_cut_inside_a_wrapped_url() {
+    let url = "<https://a.example/path>";
+    // `<` の直後から `>` の直前まで、どこに上限が来ても URL は丸ごと次の投稿へ送る
+    for lead in 100 - url.len() + 1..100 {
+        let text = format!("{}{url}です", "あ".repeat(lead));
+        let chunks = split_message(&text, 100);
+        assert_eq!(chunks, vec!["あ".repeat(lead), format!("{url}です")]);
+    }
+    // ちょうど収まるなら切らない
+    let text = format!("{}{url}です", "あ".repeat(100 - url.len()));
+    assert_eq!(split_message(&text, 100)[1], "です");
+}
+
+#[test]
+fn url_longer_than_a_message_is_cut_without_empty_chunks() {
+    let url = format!("<https://a.example/{}>", "x".repeat(250));
+    for text in [url.clone(), format!("見て{url}です"), format!(" {url}")] {
+        let chunks = split_message(&text, 100);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !c.trim().is_empty() && c.chars().count() <= 100),
+            "{chunks:?}"
+        );
+        assert_eq!(chunks.concat().trim(), text.trim());
+    }
+}
+
+#[test]
+fn angle_bracket_that_is_not_a_url_is_cut_as_before() {
+    let text = format!("{}<{}>", "a".repeat(50), "b".repeat(100));
+    assert_eq!(split_message(&text, 100)[0].chars().count(), 100);
+}
