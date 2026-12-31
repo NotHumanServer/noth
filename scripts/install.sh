@@ -686,12 +686,13 @@ service_main_pid() {
 # lock ファイルには終了後も pid が残り、別プロセスに再利用されうる。noth は flock の fd を開いたまま
 # 常駐するので、lsof でファイルを実際に開いている pid と一致したものだけを noth と見なす
 find_foreground() {
-    local lock="${NOTH_HOME}/data/noth.lock" pid svc cmd
+    local lock="${NOTH_HOME}/data/noth.lock" pid holders svc cmd
     [[ -f "${lock}" ]] || return 0
     pid="$(tr -dc '0-9' <"${lock}")"
     [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null || return 0
     if command -v lsof >/dev/null 2>&1; then
-        lsof -t -- "${lock}" 2>/dev/null | grep -qx "${pid}" || return 0
+        holders="$(lsof -t -- "${lock}" 2>/dev/null || true)"
+        grep -qx "${pid}" <<<"${holders}" || return 0
     else
         [[ "$(basename "$(ps -p "${pid}" -o comm= 2>/dev/null || true)")" == "noth" ]] || return 0
     fi
@@ -699,6 +700,14 @@ find_foreground() {
     [[ "${pid}" != "${svc}" ]] || return 0
     cmd="$(ps -p "${pid}" -o command= 2>/dev/null || true)"
     printf '%s\t%s\n' "${pid}" "${cmd}"
+}
+
+# 特定してからビルドや確認を挟むので、その間に PID が別のプロセスに再利用されうる。
+# 送る直前に同じ条件で特定し直し、一致したときだけ送る。送らなかったら 1 を返す
+term_foreground() {
+    [[ "$(find_foreground)" == "$1" ]] || return 1
+    # すでに終了していても落ちないよう、結果は後段の生存確認で判定する
+    kill -TERM "${1%%$'\t'*}" 2>/dev/null || true
 }
 
 FG_PID=""
@@ -862,9 +871,14 @@ if [[ "${ACTION}" != "skip" && -n "${FG_PID}" ]]; then
         ACTION="skip"
     elif (( DRY_RUN )); then
         echo "[dry-run] kill -TERM ${FG_PID}; 終了を最長 ${STOP_WAIT_SECS} 秒待つ"
+    elif ! term_foreground "${fg_line}"; then
+        if [[ -n "$(find_foreground)" ]]; then
+            echo "警告: 確認したときと別の noth run が動いているため、止めずに常駐の操作を行いません" >&2
+            ACTION="skip"
+        else
+            echo "noth run(PID ${FG_PID})は既に終了しています"
+        fi
     else
-        # すでに終了していても落ちないよう、結果は後段の生存確認で判定する
-        kill -TERM "${FG_PID}" 2>/dev/null || true
         # shellcheck disable=SC2016 # 子 bash に展開を任せるため
         wait_script='
             deadline=$(( SECONDS + $1 ))
