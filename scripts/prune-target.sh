@@ -50,7 +50,9 @@ prune_incremental() {
   local dir="$1/incremental"
   [[ -d "$dir" ]] || return 0
   ls -t "$dir" | sed -E 's/-[^-]+$//' | sort -u | while read -r crate; do
-    ls -dt "$dir/$crate"-* 2>/dev/null | tail -n +$((keep + 1)) | xargs rm -rf
+    ls -dt "$dir/$crate"-* 2>/dev/null | tail -n +$((keep + 1)) | while IFS= read -r old; do
+      rm -rf -- "$old"
+    done
   done
 }
 
