@@ -16,8 +16,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 
 const AI_STUDIO_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-// 未検証: OpenCode Go が Google 形式をどのパスで受けるかは資料に無い。AI Studio と同じ構造を仮定している
-const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/v1";
+const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/google/v1beta";
 const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 
@@ -264,8 +263,14 @@ impl GoogleProvider {
         &self,
         method: reqwest::Method,
         url: String,
+        cache_session: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
-        let req = self.client.request(method, url);
+        let mut req = self.client.request(method, url);
+        if self.preset.as_deref() == Some("opencode-go") {
+            for (k, v) in opencode_headers(cache_session) {
+                req = req.header(k, v);
+            }
+        }
         Ok(match &self.auth {
             Auth::ApiKey(key) => req.header("x-goog-api-key", key),
             // トークンの再利用と更新は gcp_auth 側が持つので、リクエストごとに取る
@@ -286,10 +291,11 @@ impl GoogleProvider {
     async fn post_once(
         &self,
         body: &serde_json::Value,
+        cache_session: Option<&str>,
     ) -> std::result::Result<serde_json::Value, Attempt> {
         let url = format!("{}:generateContent", self.target.model_url(&self.model));
         let req = self
-            .request(reqwest::Method::POST, url)
+            .request(reqwest::Method::POST, url, cache_session)
             .await
             // request が失敗するのはトークン取得だけ。通信断なら再試行で直るが、資格情報の失敗は直らない
             .map_err(|err| match err {
@@ -359,6 +365,17 @@ fn backoff(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
     }
 }
 
+/// OpenCode Go は会話ごとに固定した `x-opencode-session` と、自分の名前を名乗る User-Agent を求め、session が無いと 400 を返す。
+/// Worker は main の base を複製するので同じ値になり、Compactor は別の値になる
+fn opencode_headers(cache_session: Option<&str>) -> [(&'static str, String); 2] {
+    // 会話に紐づかない呼び出し(疎通確認など)でも空にしない
+    let session = cache_session.filter(|s| !s.is_empty()).unwrap_or("default");
+    [
+        ("x-opencode-session", format!("noth-{session}")),
+        ("User-Agent", format!("noth/{}", env!("CARGO_PKG_VERSION"))),
+    ]
+}
+
 #[async_trait]
 impl Provider for GoogleProvider {
     async fn complete(
@@ -370,7 +387,7 @@ impl Provider for GoogleProvider {
         let started = Instant::now();
         let mut attempt = 0;
         loop {
-            match self.post_once(&body).await {
+            match self.post_once(&body, prompt.cache_session.as_deref()).await {
                 Ok(resp) => {
                     let cost_ctx = wire::CostContext {
                         request_model: &self.model,
@@ -459,11 +476,17 @@ impl Provider for GoogleProvider {
             project, location, ..
         } = &self.target
         {
-            let _ = self.request(reqwest::Method::GET, String::new()).await?;
+            let _ = self
+                .request(reqwest::Method::GET, String::new(), None)
+                .await?;
             return Ok(format!("project {project} / location {location} 認証 ok"));
         }
         let req = self
-            .request(reqwest::Method::GET, self.target.model_url(&self.model))
+            .request(
+                reqwest::Method::GET,
+                self.target.model_url(&self.model),
+                None,
+            )
             .await?;
         let resp = req
             .send()
@@ -514,7 +537,7 @@ mod tests {
         let t = target("model = \"m\"\napi_key = \"k\"\npreset = \"opencode-go\"").unwrap();
         assert_eq!(
             t.model_url("m"),
-            "https://opencode.ai/inference/go/v1/models/m"
+            "https://opencode.ai/inference/go/google/v1beta/models/m"
         );
         assert!(target("model = \"m\"\npreset = \"opencode-go\"").is_err());
     }
@@ -625,5 +648,125 @@ mod tests {
         assert_eq!(request_timeout(None, Some(30)).unwrap(), Some(30));
         assert!(request_timeout(Some(30), Some(60)).is_err());
         assert!(request_timeout(Some(0), None).is_err());
+    }
+
+    /// 受け取ったリクエストのヘッダ部(小文字)を記録し、どれにも `body` を 200 で返すサーバー
+    async fn recording_server(body: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                // 本文を読み残して閉じると RST になり応答が届かないので、最後まで読む
+                loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "ヘッダの途中で切れた");
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    let head_len = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    if n == 0 || buf.len() >= head_len + length {
+                        record.lock().unwrap().push(head.to_string());
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    async fn sent_heads(preset: Option<&str>) -> Vec<String> {
+        let (url, seen) = recording_server(
+            r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#,
+        )
+        .await;
+        let provider = GoogleProvider {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            target: Target::ApiKey {
+                base_url: url.leak(),
+                api_key: "k".into(),
+            },
+            auth: Auth::ApiKey("k".into()),
+            model: "m".into(),
+            thinking_level: None,
+            retry_max: 0,
+            preset: preset.map(str::to_string),
+            pricing: pricing::Overrides::default(),
+        };
+        for session in [Some("42"), Some("42"), Some("compactor-42"), None] {
+            let prompt = LayeredPrompt {
+                active_log: vec![noth_core::types::Turn {
+                    id: None,
+                    role: noth_core::types::Role::User,
+                    kind: noth_core::types::TurnKind::Buffer,
+                    text: "hi".into(),
+                    chunk_id: None,
+                }],
+                cache_session: session.map(str::to_string),
+                ..Default::default()
+            };
+            provider
+                .complete(&prompt, &CompletionParams::default())
+                .await
+                .unwrap();
+        }
+        provider.health_check().await.unwrap();
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 5);
+        heads
+    }
+
+    #[tokio::test]
+    async fn opencode_go_sends_session_and_user_agent() {
+        let heads = sent_heads(Some("opencode-go")).await;
+        let sessions: Vec<_> = heads
+            .iter()
+            .map(|h| header(h, "x-opencode-session").unwrap())
+            .collect();
+        assert_eq!(
+            sessions,
+            [
+                "noth-42",
+                "noth-42",
+                "noth-compactor-42",
+                "noth-default",
+                "noth-default"
+            ]
+        );
+        for head in &heads {
+            assert_eq!(
+                header(head, "user-agent"),
+                Some(concat!("noth/", env!("CARGO_PKG_VERSION")))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn other_destinations_do_not_get_opencode_headers() {
+        for head in sent_heads(None).await {
+            assert_eq!(header(&head, "x-opencode-session"), None);
+            assert_eq!(header(&head, "user-agent"), None);
+        }
     }
 }

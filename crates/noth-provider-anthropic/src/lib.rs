@@ -14,7 +14,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
-const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/v1";
+const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/anthropic/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 
@@ -142,19 +142,33 @@ enum Attempt {
 }
 
 impl AnthropicProvider {
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        self.client
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        cache_session: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let req = self
+            .client
             .request(method, format!("{}{path}", self.base_url))
             .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("anthropic-version", ANTHROPIC_VERSION);
+        // base_url を上書きしていても、preset の指定だけで決める
+        if self.preset.as_deref() != Some("opencode-go") {
+            return req;
+        }
+        opencode_headers(cache_session)
+            .into_iter()
+            .fold(req, |r, (k, v)| r.header(k, v))
     }
 
     async fn post_once(
         &self,
         body: &serde_json::Value,
+        cache_session: Option<&str>,
     ) -> std::result::Result<serde_json::Value, Attempt> {
         let resp = self
-            .request(reqwest::Method::POST, "/messages")
+            .request(reqwest::Method::POST, "/messages", cache_session)
             .json(body)
             .send()
             .await
@@ -229,6 +243,17 @@ fn error_body(status: u16, raw: &str) -> String {
     }
 }
 
+/// OpenCode Go は会話ごとに固定した `x-opencode-session` と、自分の名前を名乗る User-Agent を求め、session が無いと 400 を返す。
+/// Worker は main の base を複製するので同じ値になり、Compactor は別の値になる
+fn opencode_headers(cache_session: Option<&str>) -> [(&'static str, String); 2] {
+    // 会話に紐づかない呼び出し(疎通確認など)でも空にしない
+    let session = cache_session.filter(|s| !s.is_empty()).unwrap_or("default");
+    [
+        ("x-opencode-session", format!("noth-{session}")),
+        ("User-Agent", format!("noth/{}", env!("CARGO_PKG_VERSION"))),
+    ]
+}
+
 #[async_trait]
 impl Provider for AnthropicProvider {
     async fn complete(
@@ -243,7 +268,7 @@ impl Provider for AnthropicProvider {
         let started = Instant::now();
         let mut attempt = 0;
         loop {
-            match self.post_once(&body).await {
+            match self.post_once(&body, prompt.cache_session.as_deref()).await {
                 Ok(resp) => {
                     let cost_ctx = wire::CostContext {
                         request_model: &self.model,
@@ -325,7 +350,11 @@ impl Provider for AnthropicProvider {
 
     async fn health_check(&self) -> Result<String> {
         let resp = self
-            .request(reqwest::Method::GET, &format!("/models/{}", self.model))
+            .request(
+                reqwest::Method::GET,
+                &format!("/models/{}", self.model),
+                None,
+            )
             .send()
             .await
             .map_err(|e| Error::Transport(e.to_string()))?;
@@ -398,5 +427,139 @@ mod tests {
         assert_eq!(request_timeout(None, Some(30)).unwrap(), Some(30));
         assert!(request_timeout(Some(30), Some(60)).is_err());
         assert!(request_timeout(Some(0), None).is_err());
+    }
+
+    /// `base_url` をモックに向けた設定で、factory から作る
+    fn build(section: &str) -> Arc<dyn Provider> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "noth-anthropic-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[modules]\nenabled = []\n").unwrap();
+        let config = noth_core::config::Config::load(
+            noth_core::config::Paths::resolve(Some(&path)).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        factory(&ModuleCtx {
+            name: "provider-anthropic",
+            section: toml::Value::Table(section.parse().unwrap()),
+            config: &config,
+        })
+        .unwrap()
+    }
+
+    /// 受け取ったリクエストのヘッダ部(小文字)を記録し、どれにも `body` を 200 で返すサーバー
+    async fn recording_server(body: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                // 本文を読み残して閉じると RST になり応答が届かないので、最後まで読む
+                loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "ヘッダの途中で切れた");
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    let head_len = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    if n == 0 || buf.len() >= head_len + length {
+                        record.lock().unwrap().push(head.to_string());
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    async fn sent_heads(extra: &str) -> Vec<String> {
+        let (url, seen) = recording_server(
+            r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+        )
+        .await;
+        let provider = build(&format!(
+            "api_key = \"k\"\nmodel = \"m\"\nbase_url = \"{url}\"\n{extra}"
+        ));
+        for session in [Some("42"), Some("42"), Some("compactor-42"), None] {
+            let prompt = LayeredPrompt {
+                active_log: vec![noth_core::types::Turn {
+                    id: None,
+                    role: noth_core::types::Role::User,
+                    kind: noth_core::types::TurnKind::Buffer,
+                    text: "hi".into(),
+                    chunk_id: None,
+                }],
+                cache_session: session.map(str::to_string),
+                ..Default::default()
+            };
+            provider
+                .complete(&prompt, &CompletionParams::default())
+                .await
+                .unwrap();
+        }
+        provider.health_check().await.unwrap();
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 5);
+        heads
+    }
+
+    #[tokio::test]
+    async fn opencode_go_sends_session_and_user_agent() {
+        let heads = sent_heads("preset = \"opencode-go\"").await;
+        let sessions: Vec<_> = heads
+            .iter()
+            .map(|h| header(h, "x-opencode-session").unwrap())
+            .collect();
+        assert_eq!(
+            sessions,
+            [
+                "noth-42",
+                "noth-42",
+                "noth-compactor-42",
+                "noth-default",
+                "noth-default"
+            ]
+        );
+        for head in &heads {
+            assert_eq!(
+                header(head, "user-agent"),
+                Some(concat!("noth/", env!("CARGO_PKG_VERSION")))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn other_destinations_do_not_get_opencode_headers() {
+        for head in sent_heads("").await {
+            assert_eq!(header(&head, "x-opencode-session"), None);
+            assert_eq!(header(&head, "user-agent"), None);
+        }
     }
 }

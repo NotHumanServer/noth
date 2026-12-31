@@ -280,7 +280,7 @@ cache_ttl = "5m"                 # 5m | 1h
 effort    = "low"                # low | medium | high | xhigh | max。雑談は low で速く返す。変えると直後の1回はキャッシュが効かない
 # request_timeout_secs = 120     # 1 回の試行全体の上限(旧名 timeout_secs はどちらか一方だけ)
 # OpenCode Go の Messages 形式モデルを使うときは preset を指定し、api_key にそのキーを書く
-# preset  = "opencode-go"
+# preset  = "opencode-go"         # x-opencode-session と User-Agent も付ける。base_url を上書きしても付く
 # api_key = "${OPENCODE_GO_API_KEY}"
 # 内蔵の単価表($/MTok)を上書きする。指定したキーだけが優先される。表にないモデルは金額が記録されない
 # [provider.anthropic.pricing]
@@ -295,7 +295,7 @@ api_key  = "${OPENAI_API_KEY}"
 model    = "..."
 format   = "chat"                # chat | responses
 # base_url = "..."               # 互換サーバー
-# preset   = "opencode-go"       # このとき api_key は ${OPENCODE_GO_API_KEY}
+# preset   = "opencode-go"       # このとき api_key は ${OPENCODE_GO_API_KEY}。x-opencode-session と User-Agent も付ける。base_url を上書きしても付く
 # preset   = "codex"             # ChatGPT のサブスクリプションで Codex を使う。api_key は不要で、先に `noth auth codex` を実行する。format は responses に固定
 # request_timeout_secs = 120     # 1 回の試行全体の上限(旧名 timeout_secs はどちらか一方だけ)。進んでいるストリームでも超えたら切って再試行する。codex は既定 300
 # idle_timeout_secs    = 45      # codex の SSE で、SSE のバイトが何も届かない時間の上限。超えたらその試行を捨てて再試行する。reasoning 要約を要求しているが、Codex 実機での効果は未検証。高 effort で途中で切られるようなら大きくする。0 は不可
@@ -313,6 +313,7 @@ format   = "chat"                # chat | responses
 api_key = "${GOOGLE_AI_STUDIO_API_KEY}"
 model   = "..."
 # request_timeout_secs = 120   # 1 回の試行全体の上限(旧名 timeout_secs はどちらか一方だけ)
+# preset           = "opencode-go"      # このとき api_key は ${OPENCODE_GO_API_KEY}
 # preset           = "agent-platform"   # このとき api_key は不要
 # project          = "my-project"
 # location         = "us-central1"

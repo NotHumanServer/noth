@@ -21,7 +21,7 @@ use serde_json::Value;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/v1";
+const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 pub fn register(reg: &mut Registry) {
@@ -154,6 +154,7 @@ fn factory(ctx: &ModuleCtx) -> Result<Arc<dyn Provider>> {
         retry_max: ctx.config.context.retry_max,
         streaming: codex,
         idle_timeout: Duration::from_secs(idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)),
+        opencode_go: s.preset.as_deref() == Some("opencode-go"),
         compat: s.preset.is_some() || s.base_url.is_some(),
         reuse: reuse::ReuseTracker::default(),
     }))
@@ -173,6 +174,8 @@ struct OpenAiProvider {
     idle_timeout: Duration,
     /// preset / base_url 指定時。互換サーバー向けの挙動に切り替える
     compat: bool,
+    /// base_url を上書きしていても、preset の指定だけで決める
+    opencode_go: bool,
     reuse: reuse::ReuseTracker,
 }
 
@@ -450,6 +453,17 @@ fn cache_headers(prompt: &LayeredPrompt) -> Vec<(&'static str, String)> {
     }
 }
 
+/// OpenCode Go は会話ごとに固定した `x-opencode-session` と、自分の名前を名乗る User-Agent を求め、session が無いと 400 を返す。
+/// Worker は main の base を複製するので同じ値になり、Compactor は別の値になる
+fn opencode_headers(cache_session: Option<&str>) -> [(&'static str, String); 2] {
+    // 会話に紐づかない呼び出し(疎通確認など)でも空にしない
+    let session = cache_session.filter(|s| !s.is_empty()).unwrap_or("default");
+    [
+        ("x-opencode-session", format!("noth-{session}")),
+        ("User-Agent", format!("noth/{}", env!("CARGO_PKG_VERSION"))),
+    ]
+}
+
 #[async_trait]
 impl Provider for OpenAiProvider {
     async fn complete(
@@ -474,6 +488,8 @@ impl Provider for OpenAiProvider {
         };
         let extra_headers = if codex {
             cache_headers(prompt)
+        } else if self.opencode_go {
+            opencode_headers(prompt.cache_session.as_deref()).to_vec()
         } else {
             Vec::new()
         };
@@ -607,9 +623,15 @@ impl Provider for OpenAiProvider {
                 self.model
             ));
         }
-        let resp = self
+        let mut req = self
             .request(reqwest::Method::GET, &format!("/models/{}", self.model))
-            .await?
+            .await?;
+        if self.opencode_go {
+            for (k, v) in opencode_headers(None) {
+                req = req.header(k, v);
+            }
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| Error::Transport(e.to_string()))?;
@@ -654,7 +676,7 @@ mod tests {
         );
         assert_eq!(
             resolve_base_url(Some("opencode-go"), None).unwrap(),
-            "https://opencode.ai/inference/go/v1"
+            "https://opencode.ai/inference/go/openai/v1"
         );
         assert_eq!(
             resolve_base_url(Some("opencode-go"), Some("http://localhost:1/v1/")).unwrap(),
@@ -789,6 +811,7 @@ mod tests {
             streaming: true,
             idle_timeout: Duration::from_millis(200),
             compat: true,
+            opencode_go: false,
             reuse: reuse::ReuseTracker::default(),
         };
         let prompt = LayeredPrompt {
@@ -907,6 +930,7 @@ mod tests {
             streaming: true,
             idle_timeout: Duration::from_secs(5),
             compat: true,
+            opencode_go: false,
             reuse: reuse::ReuseTracker::default(),
         };
         let prompt = LayeredPrompt {
@@ -951,6 +975,7 @@ mod tests {
             streaming: true,
             idle_timeout: Duration::from_millis(300),
             compat: true,
+            opencode_go: false,
             reuse: reuse::ReuseTracker::default(),
         };
         let prompt = LayeredPrompt {
@@ -970,5 +995,139 @@ mod tests {
             .unwrap();
         assert_eq!(c.text.as_deref(), Some("ok"));
         assert!(started.elapsed() > Duration::from_millis(300));
+    }
+
+    /// `base_url` をモックに向けた設定で、factory から作る
+    fn build(section: &str) -> Arc<dyn Provider> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "noth-openai-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[modules]\nenabled = []\n").unwrap();
+        let config = noth_core::config::Config::load(
+            noth_core::config::Paths::resolve(Some(&path)).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        factory(&ModuleCtx {
+            name: "provider-openai",
+            section: toml::Value::Table(section.parse().unwrap()),
+            config: &config,
+        })
+        .unwrap()
+    }
+
+    /// 受け取ったリクエストのヘッダ部(小文字)を記録し、どれにも `body` を 200 で返すサーバー
+    async fn recording_server(body: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                // 本文を読み残して閉じると RST になり応答が届かないので、最後まで読む
+                loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "ヘッダの途中で切れた");
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    let head_len = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    if n == 0 || buf.len() >= head_len + length {
+                        record.lock().unwrap().push(head.to_string());
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    async fn sent_heads(extra: &str) -> Vec<String> {
+        let (url, seen) = recording_server(r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#).await;
+        let provider = build(&format!(
+            "api_key = \"k\"\nmodel = \"m\"\nbase_url = \"{url}\"\n{extra}"
+        ));
+        for session in [Some("42"), Some("42"), Some("compactor-42"), None] {
+            let prompt = LayeredPrompt {
+                active_log: vec![noth_core::types::Turn {
+                    id: None,
+                    role: noth_core::types::Role::User,
+                    kind: noth_core::types::TurnKind::Buffer,
+                    text: "hi".into(),
+                    chunk_id: None,
+                }],
+                cache_session: session.map(str::to_string),
+                ..Default::default()
+            };
+            provider
+                .complete(&prompt, &CompletionParams::default())
+                .await
+                .unwrap();
+        }
+        provider.health_check().await.unwrap();
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 5);
+        heads
+    }
+
+    #[tokio::test]
+    async fn opencode_go_sends_session_and_user_agent() {
+        for format in ["chat", "responses"] {
+            let heads =
+                sent_heads(&format!("preset = \"opencode-go\"\nformat = \"{format}\"")).await;
+            let sessions: Vec<_> = heads
+                .iter()
+                .map(|h| header(h, "x-opencode-session").unwrap())
+                .collect();
+            assert_eq!(
+                sessions,
+                [
+                    "noth-42",
+                    "noth-42",
+                    "noth-compactor-42",
+                    "noth-default",
+                    "noth-default"
+                ]
+            );
+            for head in &heads {
+                assert_eq!(
+                    header(head, "user-agent"),
+                    Some(concat!("noth/", env!("CARGO_PKG_VERSION")))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_destinations_do_not_get_opencode_headers() {
+        for head in sent_heads("").await {
+            assert_eq!(header(&head, "x-opencode-session"), None);
+            assert_eq!(header(&head, "user-agent"), None);
+        }
     }
 }
