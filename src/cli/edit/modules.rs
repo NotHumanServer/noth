@@ -41,59 +41,69 @@ fn comment_lines(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(String::from)
 }
 
-/// 1 行に収まる配列(`["a", "b"]`)は None。コメントを持てないので toml_edit の整形に任せる
-fn split_entries(arr: &Array) -> Option<(Vec<ModuleEntry>, Vec<String>)> {
-    let multiline = arr
-        .iter()
-        .any(|v| decor_text(v.decor().prefix()).contains('\n'))
-        || arr.trailing().as_str().is_some_and(|t| t.contains('\n'));
-    if !multiline {
-        return None;
-    }
-    let mut entries: Vec<ModuleEntry> = Vec::new();
-    for v in arr.iter() {
-        let prefix = decor_text(v.decor().prefix());
-        // 先頭行は直前の要素の行末コメント、以降が自分の直前コメント
-        let (first, rest) = match prefix.split_once('\n') {
-            Some((f, r)) => (f.to_string(), r.to_string()),
-            None => (prefix.clone(), String::new()),
-        };
-        match entries.last_mut() {
-            Some(prev) if first.contains('#') => prev.trail = Some(first.trim_end().to_string()),
-            None if first.contains('#') => {
-                return None;
-            }
-            _ => {}
-        }
-        entries.push(ModuleEntry {
-            lead: comment_lines(&rest).collect(),
-            name: v.as_str()?.to_string(),
-            trail: None,
-        });
-    }
-    let tail = arr.trailing().as_str().unwrap_or("").to_string();
-    let (first, rest) = tail.split_once('\n').unwrap_or((&tail, ""));
-    if first.contains('#')
-        && let Some(last) = entries.last_mut()
-    {
-        last.trail = Some(first.trim_end().to_string());
-    }
-    Some((entries, comment_lines(rest).collect()))
+struct Entries {
+    /// `[` と同じ行にあるコメント。桁揃えの空白ごと保つ
+    head: String,
+    items: Vec<ModuleEntry>,
+    /// 最後の要素より後ろのコメント行
+    dangling: Vec<String>,
 }
 
-fn write_entries(arr: &mut Array, entries: &[ModuleEntry], dangling: &[String]) {
+/// 1 行に収まる配列(`["a", "b"]`)は None。コメントを持てないので toml_edit の整形に任せる
+fn split_entries(arr: &Array) -> Option<Entries> {
+    // 要素の間の文字列。カンマの前のコメントは前の要素の suffix に入る
+    let mut gaps = vec![String::new()];
+    for v in arr.iter() {
+        if let Some(gap) = gaps.last_mut() {
+            gap.push_str(&decor_text(v.decor().prefix()));
+        }
+        gaps.push(decor_text(v.decor().suffix()));
+    }
+    if let Some(gap) = gaps.last_mut() {
+        gap.push_str(arr.trailing().as_str().unwrap_or(""));
+    }
+    if !gaps.iter().any(|g| g.contains('\n')) {
+        return None;
+    }
+    // 先頭行は直前の要素(先頭なら `[`)の行末コメント、以降が次の要素の直前コメント
+    let mut gaps = gaps.iter().map(|gap| {
+        let (first, rest) = gap.split_once('\n').unwrap_or((gap, ""));
+        let trail = first.contains('#').then(|| first.trim_end().to_string());
+        (trail, comment_lines(rest).collect::<Vec<_>>())
+    });
+    let (head, mut lead) = gaps.next()?;
+    let mut items: Vec<ModuleEntry> = Vec::new();
+    for (v, (trail, next_lead)) in arr.iter().zip(gaps) {
+        items.push(ModuleEntry {
+            lead: std::mem::replace(&mut lead, next_lead),
+            name: v.as_str()?.to_string(),
+            trail,
+        });
+    }
+    Some(Entries {
+        head: head.unwrap_or_default(),
+        items,
+        dangling: lead,
+    })
+}
+
+fn write_entries(arr: &mut Array, entries: &Entries) {
     let mut new = Array::new();
-    let mut prev_trail = "";
-    for e in entries {
+    let mut prev_trail = entries.head.as_str();
+    for e in &entries.items {
         let mut v = Value::from(e.name.as_str());
         let leads: String = e.lead.iter().map(|l| format!("  {l}\n")).collect();
         v.decor_mut().set_prefix(format!("{prev_trail}\n{leads}  "));
         new.push_formatted(v);
         prev_trail = e.trail.as_deref().unwrap_or("");
     }
-    let dangling: String = dangling.iter().map(|l| format!("  {l}\n")).collect();
+    let dangling: String = entries
+        .dangling
+        .iter()
+        .map(|l| format!("  {l}\n"))
+        .collect();
     new.set_trailing(format!("{prev_trail}\n{dangling}"));
-    new.set_trailing_comma(true);
+    new.set_trailing_comma(!new.is_empty());
     *new.decor_mut() = arr.decor().clone();
     *arr = new;
 }
@@ -105,14 +115,14 @@ pub fn enable_module(doc: &mut DocumentMut, name: &str) -> Result<bool> {
     }
     let arr = enabled_array(doc)?;
     match split_entries(arr) {
-        Some((mut entries, dangling)) => {
+        Some(mut entries) => {
             // 末尾の宙に浮いたコメントは、直前に外した要素の注意書きなので新しい末尾要素に戻す
-            entries.push(ModuleEntry {
-                lead: dangling,
+            entries.items.push(ModuleEntry {
+                lead: std::mem::take(&mut entries.dangling),
                 name: name.to_string(),
                 trail: None,
             });
-            write_entries(arr, &entries, &[]);
+            write_entries(arr, &entries);
         }
         None => arr.push(name),
     }
@@ -136,14 +146,14 @@ pub fn disable_module(doc: &mut DocumentMut, name: &str) -> Result<bool> {
         return Ok(false);
     };
     match split_entries(arr) {
-        Some((mut entries, mut dangling)) => {
-            let removed = entries.remove(idx);
+        Some(mut entries) => {
+            let removed = entries.items.remove(idx);
             // 外した要素の直前コメント(注意書き)は捨てず、次の要素の前、無ければ末尾に残す。行末コメントは要素と一緒に消える
-            match entries.get_mut(idx) {
+            match entries.items.get_mut(idx) {
                 Some(next) => next.lead.splice(0..0, removed.lead).for_each(drop),
-                None => dangling.splice(0..0, removed.lead).for_each(drop),
+                None => entries.dangling.splice(0..0, removed.lead).for_each(drop),
             }
-            write_entries(arr, &entries, &dangling);
+            write_entries(arr, &entries);
         }
         None => {
             arr.remove(idx);

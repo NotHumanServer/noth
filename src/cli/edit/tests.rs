@@ -252,6 +252,53 @@ fn single_line_array_stays_single_line() {
 }
 
 #[test]
+fn comment_after_the_opening_bracket_is_kept() {
+    let text = concat!(
+        "[modules]\nenabled = [  # 有効な module\n",
+        "  # 最初の注意書き\n",
+        "  \"a\",  # a の説明\n",
+        "  \"b\",  # b の説明\n",
+        "]\n",
+    );
+    let mut d: DocumentMut = text.parse().unwrap();
+    assert!(disable_module(&mut d, "a").unwrap());
+    assert_eq!(
+        d.to_string(),
+        concat!(
+            "[modules]\nenabled = [  # 有効な module\n",
+            "  # 最初の注意書き\n",
+            "  \"b\",  # b の説明\n",
+            "]\n",
+        )
+    );
+    assert!(enable_module(&mut d, "c").unwrap());
+    assert!(disable_module(&mut d, "b").unwrap());
+    assert!(disable_module(&mut d, "c").unwrap());
+    assert_eq!(
+        d.to_string(),
+        "[modules]\nenabled = [  # 有効な module\n  # 最初の注意書き\n]\n"
+    );
+    assert!(enable_module(&mut d, "a").unwrap());
+    assert_eq!(
+        d.to_string(),
+        "[modules]\nenabled = [  # 有効な module\n  # 最初の注意書き\n  \"a\",\n]\n"
+    );
+}
+
+#[test]
+fn comment_before_a_comma_or_without_a_trailing_comma_is_kept() {
+    let mut d: DocumentMut =
+        "[modules]\nenabled = [\"a\" # a の説明\n, \"b\", \"c\" # c の説明\n]\n"
+            .parse()
+            .unwrap();
+    assert!(disable_module(&mut d, "b").unwrap());
+    assert_eq!(
+        d.to_string(),
+        "[modules]\nenabled = [\n  \"a\", # a の説明\n  \"c\", # c の説明\n]\n"
+    );
+}
+
+#[test]
 fn env_set_replaces_or_appends() {
     let text = "# c\nA=\nB=old\n# C=x\n";
     assert_eq!(
