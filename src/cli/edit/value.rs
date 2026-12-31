@@ -93,7 +93,7 @@ pub fn typed_value(key: &str, raw: &str, force_string: bool) -> Result<Value> {
         return Ok(string_value(raw));
     }
     let last = key.rsplit('.').next().unwrap_or(key);
-    if last == "allowed_users" {
+    if last == "allowed_users" || last == "ignored_channels" {
         return id_list(raw);
     }
     let value = plain_value(raw)?;

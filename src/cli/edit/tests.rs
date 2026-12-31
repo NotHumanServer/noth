@@ -88,6 +88,10 @@ fn id_keys_are_strings() {
         .collect();
     assert_eq!(items, ["111", "222"]);
     assert!(typed_value("channel.discord.allowed_users", "[111", false).is_err());
+    let ignored = typed("channel.discord.ignored_channels", "333333333333333333");
+    assert_eq!(ignored.to_string(), "[\"333333333333333333\"]");
+    let ignored = typed("channel.discord.ignored_channels", "[333, 444]");
+    assert_eq!(ignored.to_string(), "[\"333\", \"444\"]");
 }
 
 #[test]
