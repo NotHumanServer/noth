@@ -104,7 +104,7 @@ pub fn build_chat_request(
     }
     for item in &prompt.tool_exchange {
         match item {
-            ExchangeItem::Assistant { text, calls, .. } => {
+            ExchangeItem::Assistant { text, calls, raw } => {
                 let text = text.as_deref().filter(|t| !t.is_empty());
                 if text.is_none() && calls.is_empty() {
                     continue;
@@ -121,6 +121,10 @@ pub fn build_chat_request(
                             })
                         })
                         .collect();
+                }
+                // DeepSeek の思考モードは、tools 付きのリクエストで過去の reasoning_content を欠くと 400 を返す
+                if let Some(reasoning) = raw.as_ref().and_then(|r| r.get("reasoning_content")) {
+                    m["reasoning_content"] = reasoning.clone();
                 }
                 messages.push(m);
             }
@@ -391,6 +395,12 @@ pub fn parse_chat_response(resp: &Value, cost_ctx: &CostContext) -> Result<Compl
         ));
     }
 
+    // reasoning_content を返すモデルのときだけ持つ。ほかのモデルへの次のリクエストは変えない
+    let has_reasoning = message
+        .get("reasoning_content")
+        .is_some_and(Value::is_string);
+    let raw_assistant = (has_reasoning && !tool_calls.is_empty()).then(|| message.clone());
+
     let prompt = u64_at(resp, "/usage/prompt_tokens");
     let cached = u64_at(resp, "/usage/prompt_tokens_details/cached_tokens");
     let written = u64_at(resp, "/usage/prompt_tokens_details/cache_write_tokens");
@@ -405,7 +415,7 @@ pub fn parse_chat_response(resp: &Value, cost_ctx: &CostContext) -> Result<Compl
             cached_tokens: cached,
             output_tokens: output,
         },
-        raw_assistant: None,
+        raw_assistant,
         cost: Some(cost_record(resp, cost_ctx, counts)),
     })
 }
@@ -785,6 +795,70 @@ mod tests {
             msgs[5],
             json!({"role": "tool", "tool_call_id": "call_1", "content": "結果"})
         );
+    }
+
+    #[test]
+    fn chat_reasoning_content_survives_the_tool_round_trip() {
+        let respond = |extra: Value| {
+            let mut message = json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"x\"}"}},
+            ]});
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let resp = json!({"choices": [{"message": message, "finish_reason": "tool_calls"}]});
+            parse_chat_response(&resp, &cx()).unwrap()
+        };
+        let request = |raw: Option<Value>| {
+            let mut p = prompt();
+            p.tool_exchange = vec![
+                ExchangeItem::Assistant {
+                    text: None,
+                    calls: vec![call()],
+                    raw,
+                },
+                results(),
+            ];
+            build_chat_request("m", &p, &params(), None, true).unwrap()
+        };
+        let plain = request(None);
+
+        let c = respond(json!({"reasoning_content": "調べる必要がある"}));
+        let mut body = request(c.raw_assistant);
+        let sent = body["messages"][4].as_object_mut().unwrap();
+        assert_eq!(
+            sent.remove("reasoning_content"),
+            Some(json!("調べる必要がある"))
+        );
+        // 足すのは reasoning_content だけ
+        assert_eq!(body.to_string(), plain.to_string());
+
+        // reasoning_content を返さないモデルへのリクエストは 1 バイトも変えない
+        for extra in [json!({}), json!({"reasoning_content": null})] {
+            let c = respond(extra);
+            assert!(c.raw_assistant.is_none());
+            assert_eq!(request(c.raw_assistant).to_string(), plain.to_string());
+        }
+        // Responses 形式の raw は配列なので、紛れても混ざらない
+        let responses_raw = json!([{"type": "reasoning", "id": "rs_1"}]);
+        assert_eq!(request(Some(responses_raw)).to_string(), plain.to_string());
+    }
+
+    #[test]
+    fn chat_reasoning_without_calls_is_not_kept_and_length_is_an_error() {
+        let parse = |finish: &str, content: &str| {
+            let resp = json!({"choices": [{
+                "message": {"content": content, "reasoning_content": "長い思考"},
+                "finish_reason": finish,
+            }]});
+            parse_chat_response(&resp, &cx())
+        };
+        let c = parse("stop", "やあ").unwrap();
+        assert_eq!(c.text.as_deref(), Some("やあ"));
+        assert!(c.raw_assistant.is_none());
+        let err = parse("length", "").unwrap_err().to_string();
+        assert!(err.contains("出力が上限に達し"), "{err}");
     }
 
     #[test]
