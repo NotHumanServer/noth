@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::jwt::{now_secs, rfc3339_utc};
 use super::oauth::{form_body, post_json, tokens_from_response};
-use super::store::FileLock;
+use super::store::{FileLock, Unsaved};
 use super::*;
 
 fn b64url_encode(data: &[u8]) -> String {
@@ -184,7 +184,14 @@ async fn pending_tokens_survive_save_failure() {
     };
     assert!(save(&path, &fresh).is_err());
     let store = TokenStore::new(path, reqwest::Client::new());
-    *store.state.lock().await = Some(fresh);
+    *store.state.lock().await = Some(Unsaved {
+        tokens: fresh,
+        stale: StoredTokens {
+            access_token: "old".into(),
+            refresh_token: "old".into(),
+            last_refresh: String::new(),
+        },
+    });
     assert_eq!(store.access_token().await.unwrap(), fresh_token);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -275,5 +282,54 @@ async fn released_lock_does_not_remove_a_successor() {
     assert!(lock_path.exists());
     drop(successor);
     assert!(!lock_path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn relogin_wins_over_unsaved_tokens() {
+    let dir = temp_dir("relogin");
+    let path = dir.join("codex-auth.json");
+    let tokens = |name: &str| StoredTokens {
+        access_token: jwt(&json!({"exp": now_secs() + 3600, "sub": name})),
+        refresh_token: name.into(),
+        last_refresh: String::new(),
+    };
+    let (old, unsaved, login) = (tokens("old"), tokens("unsaved"), tokens("login"));
+    save(&path, &old).unwrap();
+    let store = TokenStore::new(path.clone(), reqwest::Client::new());
+    *store.state.lock().await = Some(Unsaved {
+        tokens: unsaved.clone(),
+        stale: old,
+    });
+    assert_eq!(store.access_token().await.unwrap(), unsaved.access_token);
+    save(&path, &login).unwrap();
+    assert_eq!(store.access_token().await.unwrap(), login.access_token);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn login_save_waits_for_a_running_refresh() {
+    let dir = temp_dir("login-save");
+    // 初回のログインではディレクトリも無い
+    let path = dir.join("data").join("codex-auth.json");
+    let tokens = |name: &str| StoredTokens {
+        access_token: name.into(),
+        refresh_token: name.into(),
+        last_refresh: String::new(),
+    };
+    save_locked(&path, &tokens("first")).await.unwrap();
+    assert_eq!(load(&path).unwrap(), tokens("first"));
+
+    let refreshing = FileLock::acquire(&path).await.unwrap();
+    let login = tokio::spawn({
+        let (path, login) = (path.clone(), tokens("login"));
+        async move { save_locked(&path, &login).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(load(&path).unwrap(), tokens("first"));
+    save(&path, &tokens("refreshed")).unwrap();
+    drop(refreshing);
+    login.await.unwrap().unwrap();
+    assert_eq!(load(&path).unwrap(), tokens("login"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

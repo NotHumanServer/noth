@@ -42,17 +42,33 @@ pub fn load(path: &Path) -> Result<StoredTokens> {
     })
 }
 
-/// 更新中のクラッシュで refresh_token ごと失うと再ログインになるため、一時ファイル経由で置き換える
-pub fn save(path: &Path, tokens: &StoredTokens) -> Result<()> {
-    use std::io::Write;
-    let io = |e: std::io::Error| Error::Other(format!("Codex の認証ファイルを保存できません: {e}"));
+fn save_err(e: std::io::Error) -> Error {
+    Error::Other(format!("Codex の認証ファイルを保存できません: {e}"))
+}
+
+fn create_store_dir(path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(io)?;
+        builder.create(dir).map_err(save_err)?;
     }
+    Ok(())
+}
+
+/// ログイン直後の保存用。常駐側が更新の途中なら終わるのを待ち、古い系統のトークンで上書きされないようにする
+pub(super) async fn save_locked(path: &Path, tokens: &StoredTokens) -> Result<()> {
+    // 初回のログインではロックファイルを置くディレクトリがまだ無い
+    create_store_dir(path)?;
+    let _file_lock = FileLock::acquire(path).await?;
+    save(path, tokens)
+}
+
+/// 更新中のクラッシュで refresh_token ごと失うと再ログインになるため、一時ファイル経由で置き換える
+pub fn save(path: &Path, tokens: &StoredTokens) -> Result<()> {
+    use std::io::Write;
+    create_store_dir(path)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".tmp{}", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
@@ -67,7 +83,7 @@ pub fn save(path: &Path, tokens: &StoredTokens) -> Result<()> {
     });
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(io(e));
+        return Err(save_err(e));
     }
     Ok(())
 }
@@ -151,13 +167,21 @@ impl Drop for FileLock {
     }
 }
 
+/// 更新に成功したがファイルへ保存できなかったトークン
+pub(super) struct Unsaved {
+    pub(super) tokens: StoredTokens,
+    /// 保存に失敗したときファイルに残っていたトークン。ファイルがこれと違えば、
+    /// その後に `noth auth codex` などで書き直されている
+    pub(super) stale: StoredTokens,
+}
+
 /// worker と main が同じトークンを共有するため、更新はロックして1回にまとめる
 pub struct TokenStore {
     path: PathBuf,
     client: reqwest::Client,
-    /// 更新に成功したがファイルへ保存できなかったトークン。旧 refresh_token は使用済みで
-    /// ファイルに残すと再ログインになるため、保存に成功するまでメモリで持ち続ける
-    pub(super) state: Mutex<Option<StoredTokens>>,
+    /// 旧 refresh_token は使用済みで、ファイルから読み直すと再ログインになるため、
+    /// 保存に成功するかファイルが書き直されるまでメモリで持ち続ける
+    pub(super) state: Mutex<Option<Unsaved>>,
 }
 
 impl TokenStore {
@@ -169,20 +193,25 @@ impl TokenStore {
         }
     }
 
+    fn current(&self, pending: &mut Option<Unsaved>) -> Result<StoredTokens> {
+        // 再ログインで書き直されたファイルを、メモリに残った古い系統で上書きしない
+        pending.take_if(|p| load(&self.path).is_ok_and(|t| t != p.stale));
+        match pending {
+            Some(p) => Ok(p.tokens.clone()),
+            None => load(&self.path),
+        }
+    }
+
     /// 期限が近ければ更新して保存し、有効な access_token を返す
     pub async fn access_token(&self) -> Result<String> {
         let mut pending = self.state.lock().await;
-        let current = |pending: &Option<StoredTokens>| match pending {
-            Some(t) => Ok(t.clone()),
-            None => load(&self.path),
-        };
-        let tokens = current(&pending)?;
+        let tokens = self.current(&mut pending)?;
         if !needs_refresh(jwt_exp(&tokens.access_token), now_secs()) {
             return Ok(tokens.access_token);
         }
         let _file_lock = FileLock::acquire(&self.path).await?;
         // ロック待ちの間に他プロセスが更新済みのことがあるので、取得後に読み直して判定し直す
-        let tokens = current(&pending)?;
+        let tokens = self.current(&mut pending)?;
         if !needs_refresh(jwt_exp(&tokens.access_token), now_secs()) {
             return Ok(tokens.access_token);
         }
@@ -191,7 +220,11 @@ impl TokenStore {
             Ok(()) => *pending = None,
             Err(e) => {
                 tracing::warn!(%e, "更新した Codex トークンを保存できませんでした。メモリ上で使い続けます");
-                *pending = Some(fresh.clone());
+                let stale = pending.take().map_or(tokens, |p| p.stale);
+                *pending = Some(Unsaved {
+                    tokens: fresh.clone(),
+                    stale,
+                });
             }
         }
         Ok(fresh.access_token)

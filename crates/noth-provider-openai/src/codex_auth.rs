@@ -13,6 +13,7 @@ use noth_core::Result;
 use serde_json::json;
 
 use oauth::{login_err, post_form, post_json, tokens_from_response};
+use store::save_locked;
 
 pub use jwt::{account_id, base64url_decode, jwt_claims, jwt_exp, mask_account_id};
 pub use store::{StoredTokens, TokenStore, load, save};
@@ -139,7 +140,7 @@ pub async fn login(store_path: &Path, print: impl Fn(&str)) -> Result<()> {
         return Err(login_err(format!("トークン交換が HTTP {status} でした")));
     }
     let tokens = tokens_from_response(&body, "")?;
-    save(store_path, &tokens)?;
+    save_locked(store_path, &tokens).await?;
     print(&format!("保存しました: {}", store_path.display()));
     Ok(())
 }
