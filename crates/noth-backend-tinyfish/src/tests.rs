@@ -237,6 +237,39 @@ async fn gives_up_after_two_retries() {
     assert_eq!(server.recorded().len(), 3);
 }
 
+#[test]
+fn retry_after_never_panics() {
+    use crate::errors::parse_retry_after;
+    assert_eq!(
+        parse_retry_after(" 1.5 "),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(parse_retry_after("1e300"), Some(Duration::MAX));
+    assert_eq!(parse_retry_after("inf"), Some(Duration::MAX));
+    for ignored in ["-1", "-1e300", "-inf", "NaN", "soon"] {
+        assert_eq!(parse_retry_after(ignored), None, "{ignored}");
+    }
+}
+
+/// Duration に収まらない待ち時間でも panic せず、上限を超えた扱いにして再試行しない
+#[tokio::test]
+async fn huge_retry_after_fails_without_retry() {
+    for value in ["1e300", "inf"] {
+        let server = MockServer::start(move |_, _| {
+            Reply::json(503, r#"{"error":{"code":"SERVICE_BUSY","message":"m"}}"#)
+                .with_header("Retry-After", value)
+        })
+        .await;
+        let err = server
+            .backend()
+            .search("q", &SearchOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Api { status: 503, .. }), "{value}");
+        assert_eq!(server.recorded().len(), 1, "{value}");
+    }
+}
+
 #[tokio::test]
 async fn health_check_uses_one_search() {
     let server = MockServer::start(|_, _| Reply::json(200, r#"{"results":[]}"#)).await;

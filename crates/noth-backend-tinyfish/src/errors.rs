@@ -62,13 +62,16 @@ pub(crate) fn retry_delay(
 }
 
 pub(crate) fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
-    let secs = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    parse_retry_after(
+        resp.headers()
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?,
+    )
+}
+
+/// Duration に収まらない巨大な値は、上限を超えた待ち時間として扱う。負の値と NaN は無いものとみなす
+pub(crate) fn parse_retry_after(value: &str) -> Option<Duration> {
+    let secs = value.trim().parse::<f64>().ok()?;
+    (secs >= 0.0).then(|| Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
 }
