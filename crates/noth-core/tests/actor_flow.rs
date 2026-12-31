@@ -3829,3 +3829,32 @@ async fn hard_limit_acts_once_per_measured_usage() {
         assert!(!turns.iter().any(|t| t.text.contains("話題A-2")));
     }
 }
+
+#[tokio::test]
+async fn goal_line_is_removed_from_a_request_report() {
+    let mut h = Harness::with_worker().await;
+    h.router
+        .set(with_delivery(spawn_answers(), "normal_report"));
+    h.provider.script_text("調べるね\n[Goal]\n天気");
+    h.provider
+        .script_text("明日は晴れだよ\n [Goal] 週末の天気\n傘は要らないよ");
+    h.say(GENERAL, "天気調べて").await;
+    assert_eq!(h.process_next_job().await, "join");
+    assert_eq!(h.sent()[1].1, "明日は晴れだよ\n傘は要らないよ");
+    let turns = h.store.active_turns(GUILD).await.unwrap();
+    assert_eq!(turns.last().unwrap().text, h.sent()[1].1);
+}
+
+#[tokio::test]
+async fn request_report_with_only_a_goal_line_is_treated_as_empty() {
+    let mut h = Harness::with_worker().await;
+    h.router
+        .set(with_delivery(spawn_answers(), "normal_report"));
+    h.provider.script_text("調べるね\n[Goal]\n天気");
+    h.provider.script_text("[Goal] 週末の天気");
+    h.say(GENERAL, "天気調べて").await;
+    assert_eq!(h.process_next_job().await, "join");
+    assert_eq!(h.sent().len(), 1);
+    let turns = h.store.active_turns(GUILD).await.unwrap();
+    assert_eq!(turns.last().unwrap().kind, TurnKind::Conclusion);
+}

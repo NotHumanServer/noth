@@ -557,6 +557,16 @@ pub fn split_ack_goal(text: &str) -> Option<(String, String)> {
     None
 }
 
+/// `[Goal]` で始まる行を取り除く。Worker を起動できない場面の返事で、書式だけが人に見えないようにするため
+pub fn strip_goal_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with(GOAL_MARKER))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 /// main が tool を直接呼んだときの Goal。tool_calls 自体は Layer 3 に残さないので、呼び出しの中身を文章として渡す。
 /// 呼び出しだけでは何を頼まれたか分からない(`shell true` のような中身の無い呼び出しもある)ので、発言先と本文も添える
 pub fn goal_from_tool_calls(

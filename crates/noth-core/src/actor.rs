@@ -1370,9 +1370,15 @@ impl Actor {
             .trigger_message_id
             .filter(|_| style == DeliveryStyle::ReplyAnchor);
         let posted = match &completion {
-            Ok(c) => match c.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            // 報告から Worker は起動できない。待っている人がいるので、[Goal] の行だけを外して報告は投稿する
+            Ok(c) => match c
+                .text
+                .as_deref()
+                .map(layers::strip_goal_lines)
+                .filter(|t| !t.is_empty())
+            {
                 Some(text) => {
-                    let reply = self.split_reply(text);
+                    let reply = self.split_reply(&text);
                     if reply.post.is_empty() {
                         // 投稿していない応答は Layer 3 に残さない。覚えた事実だけは書く
                         self.record_memos(&reply.memos).await;
@@ -1386,7 +1392,7 @@ impl Actor {
                         {
                             Ok(_) => {
                                 self.record_memos(&reply.memos).await;
-                                Some(text.to_string())
+                                Some(text)
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, run_id, "報告を投稿できませんでした");
