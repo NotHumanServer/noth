@@ -29,6 +29,21 @@ pub(super) fn form_body(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
+/// 成功の応答を読み切れないのは通信の問題なので、項目が欠けた応答として扱わない。
+/// 失敗の応答は status だけで判断できるので、本文を読めなくても status を伝える
+async fn read_json(resp: reqwest::Response) -> std::result::Result<(u16, Value), Error> {
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(e) if status.is_success() => return Err(Error::Transport(e.to_string())),
+        Err(_) => String::new(),
+    };
+    Ok((
+        status.as_u16(),
+        serde_json::from_str(&text).unwrap_or_default(),
+    ))
+}
+
 pub(super) async fn post_form(
     client: &reqwest::Client,
     pairs: &[(&str, &str)],
@@ -43,9 +58,7 @@ pub(super) async fn post_form(
         .send()
         .await
         .map_err(|e| Error::Transport(e.to_string()))?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    Ok((status, serde_json::from_str(&text).unwrap_or_default()))
+    read_json(resp).await
 }
 
 pub(super) fn tokens_from_response(body: &Value, fallback_refresh: &str) -> Result<StoredTokens> {
@@ -114,7 +127,5 @@ pub(super) async fn post_json(
         .send()
         .await
         .map_err(|e| Error::Transport(e.to_string()))?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    Ok((status, serde_json::from_str(&text).unwrap_or_default()))
+    read_json(resp).await
 }

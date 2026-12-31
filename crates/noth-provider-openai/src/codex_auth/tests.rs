@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::jwt::{now_secs, rfc3339_utc};
-use super::oauth::{form_body, tokens_from_response};
+use super::oauth::{form_body, post_json, tokens_from_response};
 use super::store::FileLock;
 use super::*;
 
@@ -229,4 +229,35 @@ fn store_dir_is_private() {
         .mode();
     assert_eq!(mode & 0o777, 0o700);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Content-Length より短い本文で切断する応答を 1 回だけ返す
+async fn truncated_response(status: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: 100\r\n\r\n{{\"a\":");
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+    url
+}
+
+#[tokio::test]
+async fn truncated_success_body_is_a_transport_error() {
+    let client = reqwest::Client::new();
+    let url = truncated_response("200 OK").await;
+    let got = post_json(&client, &url, &json!({})).await;
+    assert!(
+        matches!(got, Err(noth_core::Error::Transport(_))),
+        "{got:?}"
+    );
+    // 失敗の応答は status だけで判断するので、本文が切れても通信エラーにしない
+    let url = truncated_response("400 Bad Request").await;
+    let got = post_json(&client, &url, &json!({})).await;
+    assert!(matches!(got, Ok((400, _))), "{got:?}");
 }
