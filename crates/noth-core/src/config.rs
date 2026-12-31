@@ -341,6 +341,12 @@ pub struct CompactorSettings {
 /// これより小さいと雛形の 4 見出しすら収まらず、Dreaming も記憶を整理できない
 const MIN_MEMORY_MAX_CHARS: usize = 500;
 
+/// Semaphore が受け付けない巨大な値を弾く。1 サーバーの Bot がこれだけ同時に Worker を動かすことはない
+const MAX_CONCURRENT_WORKERS: usize = 100;
+/// 1 年。時刻の計算やミリ秒への換算での桁あふれを防ぐ
+const MAX_WORKER_TIMEOUT_SECS: u64 = 365 * 24 * 3600;
+const MAX_IDLE_MINUTES: u64 = 365 * 24 * 60;
+
 /// 長期記憶 MEMORY.md(Layer 1.5)と Dreaming
 #[derive(Debug, Clone, Deserialize)]
 pub struct MemorySettings {
@@ -485,7 +491,7 @@ impl Config {
             )));
         }
 
-        Ok(Self {
+        let config = Self {
             paths,
             modules,
             profile,
@@ -494,7 +500,75 @@ impl Config {
             memory,
             table,
             env,
-        })
+        };
+        config.check_ranges()?;
+        Ok(config)
+    }
+
+    /// 無効な module のセクションは `${VAR}` 未解決のことがあり、使われもしないので検査しない
+    fn check_ranges(&self) -> Result<()> {
+        let bad = |msg: String| Err(Error::Config(msg));
+        let context = &self.context;
+        if context.prompt_hard_limit_tokens == 0 {
+            return bad("[context] prompt_hard_limit_tokens は 1 以上: 0".into());
+        }
+        if context.max_tokens == 0 {
+            return bad("[context] max_tokens は 1 以上: 0".into());
+        }
+        let th = &self.router.thresholds;
+        for (key, v) in [
+            ("is_noise_or_meme", th.is_noise_or_meme),
+            ("is_topic_shift", th.is_topic_shift),
+            ("needs_outside_work", th.needs_outside_work),
+            ("corrects_noth", th.corrects_noth),
+            ("worth_supplement", th.worth_supplement),
+            ("min_confidence", th.min_confidence),
+        ] {
+            // NaN もここで弾かれる
+            if !(0.0..=1.0).contains(&v) {
+                return bad(format!("[router.thresholds] {key} は 0.0〜1.0: {v}"));
+            }
+        }
+        if self.is_enabled("channel-discord")
+            && let Some(v) = self.module_section("channel-discord").get("debounce_secs")
+        {
+            // 最初の発言から MAX_WAIT で打ち切るので、それより長い値は効かない
+            let max = crate::ingest::MAX_WAIT.as_secs();
+            let secs = v.as_float().or_else(|| v.as_integer().map(|i| i as f64));
+            if !secs.is_some_and(|s| (0.0..=max as f64).contains(&s)) {
+                return bad(format!(
+                    "[channel.discord] debounce_secs は 0〜{max} の数値: {v}"
+                ));
+            }
+        }
+        if self.is_enabled("worker") {
+            let worker = self.worker_settings()?;
+            if !(1..=MAX_CONCURRENT_WORKERS).contains(&worker.max_concurrent) {
+                return bad(format!(
+                    "[worker] max_concurrent は 1〜{MAX_CONCURRENT_WORKERS}: {}",
+                    worker.max_concurrent
+                ));
+            }
+            if worker.timeout_secs > MAX_WORKER_TIMEOUT_SECS {
+                return bad(format!(
+                    "[worker] timeout_secs は {MAX_WORKER_TIMEOUT_SECS} 以下: {}",
+                    worker.timeout_secs
+                ));
+            }
+        }
+        if self.is_enabled("compactor") {
+            let compactor = self.compactor_settings()?;
+            if compactor.idle_minutes > MAX_IDLE_MINUTES {
+                return bad(format!(
+                    "[compactor] idle_minutes は {MAX_IDLE_MINUTES} 以下: {}",
+                    compactor.idle_minutes
+                ));
+            }
+            if compactor.digest_max_chars == 0 {
+                return bad("[compactor] digest_max_chars は 1 以上: 0".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn is_enabled(&self, module: &str) -> bool {
@@ -1546,6 +1620,69 @@ api_key = "${{OTHER}}"
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn out_of_range_values_are_rejected_at_load() {
+        const ALL: &str = "[modules]\nenabled = [\"channel-discord\", \"worker\", \"compactor\"]\n";
+        let check = |section: &str, key: &str, bad: &[&str], ok: &[&str]| {
+            for v in bad {
+                let err = load(&format!("{ALL}[{section}]\n{key} = {v}\n"), "")
+                    .err()
+                    .unwrap_or_else(|| panic!("[{section}] {key} = {v} が通ってしまった"))
+                    .to_string();
+                assert!(err.contains(section) && err.contains(key), "{err}");
+            }
+            for v in ok {
+                if let Err(e) = load(&format!("{ALL}[{section}]\n{key} = {v}\n"), "") {
+                    panic!("[{section}] {key} = {v}: {e}");
+                }
+            }
+        };
+        const MAX: &str = "9223372036854775807";
+        check("context", "prompt_hard_limit_tokens", &["0"], &["1", MAX]);
+        check("context", "max_tokens", &["0"], &["1"]);
+        for key in [
+            "is_noise_or_meme",
+            "is_topic_shift",
+            "needs_outside_work",
+            "corrects_noth",
+            "worth_supplement",
+            "min_confidence",
+        ] {
+            check(
+                "router.thresholds",
+                key,
+                &["-0.1", "1.1", "nan", "inf"],
+                &["0.0", "1.0"],
+            );
+        }
+        check(
+            "channel.discord",
+            "debounce_secs",
+            &["-1", "10.5", "1e300", "nan", "inf", "\"2\""],
+            &["0", "0.05", "10"],
+        );
+        check(
+            "worker",
+            "max_concurrent",
+            &["0", "101", MAX],
+            &["1", "100"],
+        );
+        check("worker", "timeout_secs", &["31536001", MAX], &["31536000"]);
+        check(
+            "compactor",
+            "idle_minutes",
+            &["525601", MAX],
+            &["0", "525600"],
+        );
+        check("compactor", "digest_max_chars", &["0"], &["1"]);
+    }
+
+    #[test]
+    fn disabled_module_sections_are_not_range_checked() {
+        let c = "[modules]\nenabled = []\n[channel.discord]\ndebounce_secs = -1\n[worker]\nmax_concurrent = 0\n[compactor]\ndigest_max_chars = 0\n";
+        assert!(load(c, "").is_ok());
     }
 
     #[test]
