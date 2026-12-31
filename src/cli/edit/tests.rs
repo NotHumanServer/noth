@@ -119,6 +119,102 @@ fn write_atomic_sets_mode_and_replaces() {
 }
 
 #[test]
+fn write_atomic_through_symlink_updates_target_and_keeps_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("noth-edit-symlink-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real.env");
+    fs::write(&target, "A=1\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = dir.join(".env");
+    symlink(&target, &link).unwrap();
+    write_atomic(&link, "A=2\n", Some(0o600)).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "A=2\n");
+    assert_eq!(fs::read_to_string(&link).unwrap(), "A=2\n");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // mode の指定がなければ、リンク先の権限を引き継ぐ
+    write_atomic(&link, "A=3\n", None).unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_atomic_through_relative_symlink_chain() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("noth-edit-rellink-test-{}", std::process::id()));
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let target = dir.join("real.env");
+    fs::write(&target, "A=1\n").unwrap();
+    let mid = sub.join("mid.env");
+    symlink("../real.env", &mid).unwrap();
+    let link = sub.join(".env");
+    symlink("mid.env", &link).unwrap();
+    write_atomic(&link, "A=2\n", None).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(fs::symlink_metadata(&mid).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "A=2\n");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_atomic_creates_missing_symlink_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("noth-edit-dangling-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let link = dir.join(".env");
+    symlink("real.env", &link).unwrap();
+    write_atomic(&link, "A=1\n", Some(0o600)).unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let target = dir.join("real.env");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "A=1\n");
+    assert_eq!(fs::read_to_string(&link).unwrap(), "A=1\n");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_atomic_rejects_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("noth-edit-cycle-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.env");
+    let b = dir.join("b.env");
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(write_atomic(&a, "A=1\n", None).is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn set_keeps_comments_and_trailing_comment() {
     let mut d = doc();
     set_key(&mut d, "channel.discord.debounce_secs", typed("a.b", "3.5")).unwrap();

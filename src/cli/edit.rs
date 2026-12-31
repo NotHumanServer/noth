@@ -108,17 +108,80 @@ pub fn unset_key(doc: &mut DocumentMut, key: &str) -> Result<bool> {
     Ok(table.remove(last).is_some())
 }
 
+/// `.` と `..` を字句的に畳む(循環検出で同じパスを同じ表記にそろえるため)
+fn normalize_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if last_is_normal {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// リンクの連鎖をたどった先のパスを返す。先がまだ無くても、最後のリンク先を返す。
+/// 循環は辿り直しを検出してエラーにし、表記ゆれで検出できない形は回数で打ち切る
+fn resolve_link(path: &Path) -> Result<std::path::PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut visited = Vec::new();
+    // OS がリンクをたどれる回数(40)を上限にする
+    for _ in 0..40 {
+        let md = match fs::symlink_metadata(&current) {
+            Ok(md) => md,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => {
+                return Err(e).with_context(|| format!("{} を確認できません", current.display()));
+            }
+        };
+        if !md.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let normalized = normalize_path(&current);
+        if visited.contains(&normalized) {
+            bail!("{} のシンボリックリンクが循環しています", path.display());
+        }
+        visited.push(normalized);
+        let target = fs::read_link(&current)
+            .with_context(|| format!("{} のリンク先を読めません", current.display()))?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            match current.parent() {
+                Some(parent) => parent.join(target),
+                None => target,
+            }
+        };
+    }
+    bail!("{} のシンボリックリンクが循環しています", path.display())
+}
+
 /// 同じディレクトリの一時ファイルに書いてから rename する。途中で落ちても元のファイルが壊れない。
+/// 対象がシンボリックリンクなら、リンク自体ではなくリンク先を更新する(rename でリンクを潰さないため)。
 /// `mode` が None なら既存ファイルの権限を引き継ぎ、無ければ 0644 にする(シークレットは Some(0o600))
 pub fn write_atomic(path: &Path, text: &str, mode: Option<u32>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let target = resolve_link(path)?;
     let mode = mode
-        .unwrap_or_else(|| fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777));
-    let name = path
+        .unwrap_or_else(|| fs::metadata(&target).map_or(0o644, |m| m.permissions().mode() & 0o777));
+    let name = target
         .file_name()
         .context("ファイル名がありません")?
         .to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| -> Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -128,7 +191,7 @@ pub fn write_atomic(path: &Path, text: &str, mode: Option<u32>) -> Result<()> {
             .with_context(|| format!("{} を作れません", tmp.display()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path).with_context(|| format!("{} を更新できません", path.display()))
+        fs::rename(&tmp, &target).with_context(|| format!("{} を更新できません", target.display()))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
