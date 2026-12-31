@@ -15,6 +15,8 @@ use serde::Deserialize;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/anthropic/v1";
+/// usage とモデル一覧は provider ごとの base_url ではなく、この下にある
+const OPENCODE_GO_HEALTH_BASE_URL: &str = "https://opencode.ai/inference/go/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 
@@ -88,6 +90,10 @@ fn factory(ctx: &ModuleCtx) -> Result<Arc<dyn Provider>> {
             )));
         }
     };
+    // base_url を明示した場合は従来の確認にするため、preset のときだけ有効にする
+    let opencode_go_health_base_url = (s.preset.as_deref() == Some("opencode-go")
+        && s.base_url.is_none())
+    .then(|| OPENCODE_GO_HEALTH_BASE_URL.to_string());
     let base_url = s
         .base_url
         .unwrap_or_else(|| preset_url.to_string())
@@ -118,6 +124,7 @@ fn factory(ctx: &ModuleCtx) -> Result<Arc<dyn Provider>> {
         pricing: s.pricing,
         retry_max: ctx.config.context.retry_max,
         preset: s.preset,
+        opencode_go_health_base_url,
     }))
 }
 
@@ -131,6 +138,8 @@ struct AnthropicProvider {
     pricing: pricing::Overrides,
     retry_max: u32,
     preset: Option<String>,
+    /// preset = "opencode-go" かつ base_url 未指定のときだけ Some(usage とモデル一覧の接続先)
+    opencode_go_health_base_url: Option<String>,
 }
 
 enum Attempt {
@@ -160,6 +169,82 @@ impl AnthropicProvider {
         opencode_headers(cache_session)
             .into_iter()
             .fold(req, |r, (k, v)| r.header(k, v))
+    }
+
+    /// OpenCode Go の疎通確認。生成を伴わずにキーと契約を確かめる usage の後で、モデル一覧に設定のモデルがあるか確かめる
+    async fn opencode_go_health_check(&self, base_url: &str) -> Result<String> {
+        let get = |path: &str| {
+            opencode_headers(None).into_iter().fold(
+                self.client
+                    .get(format!("{base_url}{path}"))
+                    .bearer_auth(self.api_key.as_str()),
+                |req, (k, v)| req.header(k, v),
+            )
+        };
+        let detail = |status: StatusCode, raw: &str| {
+            // サーバーの応答にキーが混じっても、エラー文やログに出さない
+            error_body(status.as_u16(), &raw.replace(self.api_key.as_str(), "***"))
+        };
+        let resp = get("/usage")
+            .send()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let reason = match status {
+                StatusCode::UNAUTHORIZED => "OpenCode Go の API キーが無効です",
+                StatusCode::FORBIDDEN => "この API キーは OpenCode Go の契約の対象外です",
+                _ => "OpenCode Go の usage 確認に失敗しました",
+            };
+            let found = detail(status, &resp.text().await.unwrap_or_default());
+            let body = if found.is_empty() {
+                reason.to_string()
+            } else {
+                format!("{reason}: {found}")
+            };
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let resp = get("/models")
+            .send()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let found = detail(status, &resp.text().await.unwrap_or_default());
+            let body = if found.is_empty() {
+                "OpenCode Go のモデル一覧の確認に失敗しました".to_string()
+            } else {
+                format!("OpenCode Go のモデル一覧の確認に失敗しました: {found}")
+            };
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::Other(format!("OpenCode Go のモデル一覧を解析できません: {e}")))?;
+        let found = v["data"]
+            .as_array()
+            .map(|models| {
+                models
+                    .iter()
+                    .any(|m| m["id"].as_str() == Some(self.model.as_str()))
+            })
+            .unwrap_or(false);
+        if !found {
+            return Err(Error::Other(format!(
+                "OpenCode Go のモデル一覧に model `{}` がありません",
+                self.model
+            )));
+        }
+        Ok(format!("model {} ok", self.model))
     }
 
     async fn post_once(
@@ -349,6 +434,9 @@ impl Provider for AnthropicProvider {
     }
 
     async fn health_check(&self) -> Result<String> {
+        if let Some(base_url) = &self.opencode_go_health_base_url {
+            return self.opencode_go_health_check(base_url).await;
+        }
         let resp = self
             .request(
                 reqwest::Method::GET,
@@ -499,6 +587,90 @@ mod tests {
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
     }
 
+    /// usage とモデル一覧を返す OpenCode Go 向けモック。受け取ったヘッダ部(小文字)を記録する
+    async fn go_health_server(
+        usage_status: u16,
+        models_body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                        assert!(n > 0, "ヘッダの途中で切れた");
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    let head_len = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    if n == 0 || buf.len() >= head_len + length {
+                        record.lock().unwrap().push(head.to_string());
+                        break;
+                    }
+                }
+                let head = record.lock().unwrap().last().cloned().unwrap();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.ends_with("/usage") {
+                    let body = if usage_status == 200 {
+                        "{}"
+                    } else {
+                        r#"{"error":{"message":"go usage error"}}"#
+                    };
+                    (usage_status, body)
+                } else if path.ends_with("/models") {
+                    (200, models_body)
+                } else if path.contains("/models/") {
+                    (200, "{}")
+                } else {
+                    (404, "{}")
+                };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn go_provider(url: &str, health_base_url: Option<String>) -> AnthropicProvider {
+        AnthropicProvider {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url: url.to_string(),
+            api_key: "test-secret-key".into(),
+            model: "target-model".into(),
+            ttl: wire::CacheTtl::parse("5m").unwrap(),
+            effort: None,
+            pricing: pricing::Overrides::default(),
+            retry_max: 0,
+            preset: health_base_url.as_ref().map(|_| "opencode-go".to_string()),
+            opencode_go_health_base_url: health_base_url,
+        }
+    }
+
     async fn sent_heads(extra: &str) -> Vec<String> {
         let (url, seen) = recording_server(
             r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
@@ -561,5 +733,81 @@ mod tests {
             assert_eq!(header(&head, "x-opencode-session"), None);
             assert_eq!(header(&head, "user-agent"), None);
         }
+    }
+
+    #[tokio::test]
+    async fn opencode_go_health_check_succeeds() {
+        let (url, seen) = go_health_server(200, r#"{"data":[{"id":"target-model"}]}"#).await;
+        let provider = go_provider(&url, Some(url.clone()));
+        assert_eq!(
+            provider.health_check().await.unwrap(),
+            "model target-model ok"
+        );
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2);
+        assert!(heads[0].starts_with("get /usage "), "{}", heads[0]);
+        assert!(heads[1].starts_with("get /models "), "{}", heads[1]);
+        for head in &heads {
+            assert_eq!(
+                header(head, "authorization"),
+                Some("bearer test-secret-key")
+            );
+            assert_eq!(header(head, "x-opencode-session"), Some("noth-default"));
+            assert_eq!(
+                header(head, "user-agent"),
+                Some(concat!("noth/", env!("CARGO_PKG_VERSION")))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_go_health_check_rejects_invalid_key() {
+        let (url, seen) = go_health_server(401, r#"{"data":[]}"#).await;
+        let provider = go_provider(&url, Some(url.clone()));
+        let err = provider.health_check().await.unwrap_err().to_string();
+        assert!(err.contains("api 401"), "{err}");
+        assert!(err.contains("API キーが無効"), "{err}");
+        assert!(err.contains("go usage error"), "{err}");
+        assert!(!err.contains("test-secret-key"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_health_check_rejects_key_outside_go_contract() {
+        let (url, seen) = go_health_server(403, r#"{"data":[]}"#).await;
+        let provider = go_provider(&url, Some(url.clone()));
+        let err = provider.health_check().await.unwrap_err().to_string();
+        assert!(err.contains("api 403"), "{err}");
+        assert!(err.contains("契約の対象外"), "{err}");
+        assert!(!err.contains("test-secret-key"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn opencode_go_health_check_names_a_missing_model() {
+        let (url, seen) = go_health_server(200, r#"{"data":[{"id":"other"}]}"#).await;
+        let provider = go_provider(&url, Some(url.clone()));
+        let err = provider.health_check().await.unwrap_err().to_string();
+        assert!(err.contains("target-model"), "{err}");
+        assert!(err.contains("ありません"), "{err}");
+        assert!(!err.contains("test-secret-key"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_opencode_go_health_check_uses_the_model_endpoint() {
+        let (url, seen) = go_health_server(401, r#"{"data":[]}"#).await;
+        let provider = go_provider(&url, None);
+        assert_eq!(
+            provider.health_check().await.unwrap(),
+            "model target-model ok"
+        );
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1);
+        assert!(
+            heads[0].starts_with("get /models/target-model "),
+            "{}",
+            heads[0]
+        );
     }
 }
