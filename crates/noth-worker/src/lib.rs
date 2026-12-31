@@ -178,13 +178,16 @@ fn mask_secrets(line: &str) -> String {
 }
 
 /// 文章に近い入力(検索語、goal)向け。`key` や `author` を含む普通の単語まで伏せないよう、
-/// `name=value` の形と `Bearer <token>` だけを見る
+/// URL のクエリと認証情報、`name=value` の形、`Bearer <token>` だけを見る
 fn mask_assignments(text: &str) -> String {
     let mut mask_next = false;
     text.split_whitespace()
         .map(|word| {
             if std::mem::take(&mut mask_next) {
                 return "***".to_string();
+            }
+            if word.contains("://") {
+                return strip_url_secrets(word);
             }
             if unquote(word).eq_ignore_ascii_case("bearer") {
                 mask_next = true;
@@ -218,22 +221,29 @@ fn str_field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 fn progress_summary(tool: &str, input: &Value) -> String {
     let summary = match tool {
         "web_search" => str_field(input, "query")
-            .map(|q| format!("「{}」", q.trim()))
+            .map(|q| format!("「{}」", mask_assignments(q)))
             .unwrap_or_default(),
         "web_fetch" => {
             let urls = input.get("urls").and_then(Value::as_array);
             match urls.and_then(|u| u.first()).and_then(Value::as_str) {
                 Some(first) if urls.is_some_and(|u| u.len() > 1) => {
-                    format!("{first} ほか {} 件", urls.map_or(0, |u| u.len()) - 1)
+                    format!(
+                        "{} ほか {} 件",
+                        strip_url_secrets(first),
+                        urls.map_or(0, |u| u.len()) - 1
+                    )
                 }
-                Some(first) => first.to_string(),
+                Some(first) => strip_url_secrets(first),
                 None => String::new(),
             }
         }
         "web_agent" => {
-            let url = str_field(input, "url").unwrap_or("");
+            let url = strip_url_secrets(str_field(input, "url").unwrap_or(""));
             let goal = str_field(input, "goal").unwrap_or("");
-            format!("{url} : {}", goal.lines().next().unwrap_or(""))
+            format!(
+                "{url} : {}",
+                mask_assignments(goal.lines().next().unwrap_or(""))
+            )
         }
         "discord" => {
             // 改行や連続する空白は進捗の 1 行を崩すので 1 つの空白にまとめる
@@ -251,7 +261,7 @@ fn progress_summary(tool: &str, input: &Value) -> String {
             match action.as_str() {
                 // 「」で囲むのは検索語だけ。検索語が空のときに投稿者やチャンネル ID を囲むと検索語に見える
                 "search_messages" => match (first(&["query"]), first(&["author", "channel_id"])) {
-                    (Some(q), _) => format!("{action}「{q}」"),
+                    (Some(q), _) => format!("{action}「{}」", mask_assignments(&q)),
                     (None, Some(t)) => format!("{action} {t}"),
                     (None, None) => action,
                 },
@@ -1313,6 +1323,37 @@ mod tests {
         assert_eq!(s, "「OpenAI API key pricing」");
         assert!(mask_secrets("curl -u a:b https://h").contains("-u ***"));
         assert!(mask_secrets("/usr/bin/curl -u a:b https://h").contains("-u ***"));
+    }
+
+    #[test]
+    fn progress_summaries_drop_secrets() {
+        let url = "https://u:pw99@a.example/x?X-Amz-Signature=zzz#frag";
+        assert_eq!(
+            progress_summary("web_fetch", &json!({"urls": [url]})),
+            "https://a.example/x"
+        );
+        assert_eq!(
+            progress_summary("web_fetch", &json!({"urls": [url, "https://b"]})),
+            "https://a.example/x ほか 1 件"
+        );
+        assert_eq!(
+            progress_summary(
+                "web_agent",
+                &json!({"url": url, "goal": format!("password=hunter2 で {url} に入る")})
+            ),
+            "https://a.example/x : password=*** で https://a.example/x に入る"
+        );
+        assert_eq!(
+            progress_summary("web_search", &json!({"query": "token=abc の使い方"})),
+            "「token=*** の使い方」"
+        );
+        assert_eq!(
+            progress_summary(
+                "discord",
+                &json!({"action": "search_messages", "query": "Bearer xyz9"})
+            ),
+            "search_messages「Bearer ***」"
+        );
     }
 
     #[test]
