@@ -523,3 +523,98 @@ async fn account_status_reads_wallet() {
     let line = tool(&server).account_status().await.unwrap().unwrap();
     assert!(line.starts_with("TinyFish 残高 $10"), "{line}");
 }
+
+/// `before` と `after` は、cancel の前と後の GET が返すステップ数。None なら GET は失敗する
+fn cancellable_mock(
+    before: u32,
+    after: Option<u32>,
+) -> impl Fn(&Recorded, usize) -> Reply + Send + Sync {
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    move |req, _| {
+        if req.target == "/v1/wallet" {
+            return wallet_mock(200)(req, 0);
+        }
+        if req.target.ends_with("run-async") {
+            return Reply::json(200, r#"{"run_id":"r1"}"#);
+        }
+        if req.target.ends_with("/cancel") {
+            cancelled.store(true, Ordering::SeqCst);
+            return Reply::json(200, r#"{"run_id":"r1","status":"CANCELLED"}"#);
+        }
+        let (status, steps) = if cancelled.load(Ordering::SeqCst) {
+            ("CANCELLED", after)
+        } else {
+            ("RUNNING", Some(before))
+        };
+        match steps {
+            Some(n) => Reply::json(200, &run_json(status, &format!(r#","num_of_steps":{n}"#))),
+            None => Reply::json(404, r#"{"error":{"code":"NOT_FOUND","message":"m"}}"#),
+        }
+    }
+}
+
+/// 記録はちょうど1件。二重に数えていないことも、少し待って確かめる
+async fn only_cost(rx: &mut tokio::sync::mpsc::UnboundedReceiver<MeterEvent>) -> (u64, f64) {
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("cost が来るはず");
+    let Some(MeterEvent::Cost(c)) = event else {
+        panic!("cost が来るはず");
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rx.try_recv().is_err(), "二重に記録された");
+    (c.unit.unwrap().1, c.amount_usd.unwrap())
+}
+
+#[tokio::test]
+async fn dropped_call_records_final_steps_once_after_cancel() {
+    // 取得に失敗したとき、または観測より小さい値が返ったときは、最後に観測した値を使う
+    for (after, want) in [(Some(5), 5), (None, 3), (Some(0), 3)] {
+        let server = MockServer::start(cancellable_mock(3, after)).await;
+        let t = WebAgent::new(server.backend(), Duration::from_millis(10), 300);
+        let (ctx, mut rx) = metered_ctx();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(200),
+            t.call(json!({"url":"u","goal":"g"}), &ctx),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        let (steps, usd) = only_cost(&mut rx).await;
+        assert_eq!(steps, want);
+        assert!((usd - 0.016 * want as f64).abs() < 1e-9);
+        let targets: Vec<String> = server.recorded().into_iter().map(|r| r.target).collect();
+        let cancel = targets.iter().position(|t| t.ends_with("/cancel")).unwrap();
+        let polls_after = targets[cancel..]
+            .iter()
+            .filter(|t| *t == "/v1/runs/r1")
+            .count();
+        assert_eq!(polls_after, 1, "{targets:?}");
+    }
+}
+
+#[tokio::test]
+async fn call_dropped_while_fetching_the_rate_still_records_steps() {
+    // 429 の Retry-After で、単価の取得を timeout より長引かせる
+    let server = MockServer::start({
+        let first = std::sync::atomic::AtomicBool::new(true);
+        move |req, n| {
+            if req.target == "/v1/wallet" && first.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Reply::json(429, "{}").with_header("retry-after", "1");
+            }
+            wallet_mock(200)(req, n)
+        }
+    })
+    .await;
+    let t = tool(&server);
+    let (ctx, mut rx) = metered_ctx();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(300),
+        t.call(json!({"url":"u","goal":"g"}), &ctx),
+    )
+    .await;
+    assert!(timed_out.is_err());
+    assert_eq!(only_cost(&mut rx).await.0, 5);
+    assert!(!has_cancel(&server));
+}

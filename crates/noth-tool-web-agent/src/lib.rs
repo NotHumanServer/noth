@@ -78,30 +78,18 @@ pub struct WebAgent {
     /// エントリは run 1件あたり数十バイトなので、掃除はしない。
     /// Worker の run_id ごとの累計ステップ数。1回の調査で web_agent を繰り返し呼ばれても課金を頭打ちにする
     used_steps: Mutex<HashMap<String, u32>>,
-    /// wallet から読んだ1ステップの単価。取得に失敗した間は持たず、次の課金時に取り直す
-    step_usd: Mutex<Option<f64>>,
+    billing: StepBilling,
 }
 
-impl WebAgent {
-    pub fn new(backend: TinyFish, poll_interval: Duration, max_duration_secs: u64) -> Self {
-        Self {
-            backend,
-            poll_interval,
-            max_duration_secs,
-            grace: DEADLINE_GRACE,
-            max_steps: DEFAULT_MAX_STEPS,
-            max_steps_per_run: DEFAULT_MAX_STEPS_PER_RUN,
-            used_steps: Mutex::new(HashMap::new()),
-            step_usd: Mutex::new(None),
-        }
-    }
+/// 課金されたステップの記録。呼び出しが途中で捨てられても別 task で書き終えられるよう、clone して渡せる
+#[derive(Clone)]
+struct StepBilling {
+    backend: TinyFish,
+    /// wallet から読んだ1ステップの単価。取得に失敗した間は持たず、次の課金時に取り直す
+    step_usd: Arc<Mutex<Option<f64>>>,
+}
 
-    pub fn with_step_limits(mut self, max_steps: u32, max_steps_per_run: u32) -> Self {
-        self.max_steps = max_steps;
-        self.max_steps_per_run = max_steps_per_run;
-        self
-    }
-
+impl StepBilling {
     async fn step_usd(&self) -> Option<f64> {
         let cached = *self.step_usd.lock().expect("lock");
         if cached.is_some() {
@@ -118,7 +106,7 @@ impl WebAgent {
         rate
     }
 
-    async fn report_steps(&self, ctx: &ToolContext, steps: u32) {
+    async fn report(&self, ctx: &ToolContext, steps: u32) {
         if ctx.meter.is_none() || steps == 0 {
             return;
         }
@@ -131,6 +119,30 @@ impl WebAgent {
             amount,
             Billing::Metered,
         );
+    }
+}
+
+impl WebAgent {
+    pub fn new(backend: TinyFish, poll_interval: Duration, max_duration_secs: u64) -> Self {
+        Self {
+            billing: StepBilling {
+                backend: backend.clone(),
+                step_usd: Arc::new(Mutex::new(None)),
+            },
+            backend,
+            poll_interval,
+            max_duration_secs,
+            grace: DEADLINE_GRACE,
+            max_steps: DEFAULT_MAX_STEPS,
+            max_steps_per_run: DEFAULT_MAX_STEPS_PER_RUN,
+            used_steps: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_step_limits(mut self, max_steps: u32, max_steps_per_run: u32) -> Self {
+        self.max_steps = max_steps;
+        self.max_steps_per_run = max_steps_per_run;
+        self
     }
 
     fn used(&self, run_id: &str) -> u32 {
@@ -150,10 +162,11 @@ impl WebAgent {
 
     /// 打ち切る場合は run を止めてから理由を返す。止められなかった場合もログに残す
     async fn abort(&self, id: &str, guard: &mut CancelOnDrop, reason: String) -> ToolOutput {
-        guard.disarm();
         if let Err(e) = self.backend.agent_cancel(id).await {
             tracing::warn!(run_id = id, error = %e, "web_agent の run を cancel できませんでした");
         }
+        // cancel を待つ間に捨てられたときも記録が残るよう、終わってから外す
+        guard.disarm();
         ToolOutput {
             text: reason,
             is_error: true,
@@ -166,6 +179,7 @@ impl WebAgent {
         url: &str,
         goal: &str,
         max_steps: u32,
+        ctx: &ToolContext,
         seen_steps: &mut u32,
     ) -> Result<ToolOutput> {
         let id = self
@@ -173,7 +187,7 @@ impl WebAgent {
             .agent_run_async(url, goal, Some(max_steps), self.max_duration_secs)
             .await?;
         tracing::info!(run_id = id, "web_agent の run を開始しました");
-        let mut guard = CancelOnDrop::new(self.backend.clone(), id.clone());
+        let mut guard = CancelOnDrop::new(self.billing.clone(), ctx.clone(), id.clone());
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(self.max_duration_secs) + self.grace;
         let mut failures = 0;
@@ -193,6 +207,7 @@ impl WebAgent {
             };
             failures = 0;
             *seen_steps = run.num_of_steps.unwrap_or(*seen_steps);
+            guard.seen_steps = *seen_steps;
             let status = run.run_status();
             if status.is_terminal() {
                 break run;
@@ -226,18 +241,24 @@ fn is_transient(e: &Error) -> bool {
 }
 
 /// worker の timeout で future が捨てられると run が走り続けて課金されるため、捨てられたら cancel を送る。
+/// そこまでのステップは課金されているので、cancel の後に最終値を1回だけ読んで記録する。
 /// Drop は async にできないので、別 task に投げて結果は待たない
 struct CancelOnDrop {
-    backend: TinyFish,
+    billing: StepBilling,
+    ctx: ToolContext,
     run_id: String,
+    /// 最後に観測したステップ数。最終値を読めなかったときに使う
+    seen_steps: u32,
     armed: bool,
 }
 
 impl CancelOnDrop {
-    fn new(backend: TinyFish, run_id: String) -> Self {
+    fn new(billing: StepBilling, ctx: ToolContext, run_id: String) -> Self {
         Self {
-            backend,
+            billing,
+            ctx,
             run_id,
+            seen_steps: 0,
             armed: true,
         }
     }
@@ -255,13 +276,23 @@ impl Drop for CancelOnDrop {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let backend = self.backend.clone();
+        let billing = self.billing.clone();
+        let ctx = self.ctx.clone();
         let run_id = std::mem::take(&mut self.run_id);
+        let seen = self.seen_steps;
         handle.spawn(async move {
-            match backend.agent_cancel(&run_id).await {
+            match billing.backend.agent_cancel(&run_id).await {
                 Ok(()) => tracing::info!(run_id, "中断された web_agent の run を cancel しました"),
                 Err(e) => tracing::warn!(run_id, error = %e, "web_agent の run を cancel できませんでした"),
             }
+            let steps = match billing.backend.agent_run(&run_id).await {
+                Ok(run) => run.num_of_steps.map_or(seen, |n| n.max(seen)),
+                Err(e) => {
+                    tracing::warn!(run_id, error = %e, "最終のステップ数を取得できないため、最後に観測した値を記録します");
+                    seen
+                }
+            };
+            billing.report(&ctx, steps).await;
         });
     }
 }
@@ -382,10 +413,13 @@ impl Tool for WebAgent {
             .map_or(self.max_steps, |n| n.min(self.max_steps))
             .min(remaining);
         let mut seen = 0;
-        let result = self.run(&url, &goal, max_steps, &mut seen).await;
+        let result = self.run(&url, &goal, max_steps, ctx, &mut seen).await;
         self.add_used(&ctx.run_id, seen);
         // 中断した run も、そこまでのステップは課金されている
-        self.report_steps(ctx, seen).await;
+        // 単価の取得を待つ間に呼び出しごと捨てられても記録が残るよう、別 task で書く
+        let billing = self.billing.clone();
+        let billed_ctx = ctx.clone();
+        let _ = tokio::spawn(async move { billing.report(&billed_ctx, seen).await }).await;
         match result {
             Err(Error::Api { body, .. }) => Ok(ToolOutput {
                 text: body,
