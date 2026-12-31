@@ -4000,6 +4000,8 @@ async fn exclusion_is_checked_right_before_ack_reaction_and_silent_run() {
         (spawn_answers(), "調べるね\n[Goal]\n天気"),
         // [Goal] が無いので、Ack の代わりに 👀 を付ける場面
         (spawn_answers(), "たぶん晴れ"),
+        (answers("react", 0.0, 0.0), ""),
+        (supplement_answers(), ""),
     ] {
         let mut h = Harness::with_worker().await;
         h.attach_exclusions().await;

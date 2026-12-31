@@ -690,6 +690,9 @@ impl Actor {
             Action::Silent => Ok(()),
             // 発言しないので Layer 3 には何も足さず、発言群は静観と同じくバッファに残す
             Action::React => {
+                if self.exclusion_now(batch.channel_id).await != ExclusionNow::Allowed {
+                    return Ok(());
+                }
                 let emoji = answers.reaction.as_deref().unwrap_or_default();
                 if let Err(e) = self
                     .channel
@@ -1133,6 +1136,10 @@ impl Actor {
             trigger_message_id: batch.messages.last().map(|m| m.message_id),
             fork_message_id: self.store.max_message_id(guild).await?,
         };
+        // 頼まれていない調べものなので、除外の対象か分からないときもやめる
+        if self.exclusion_now(batch.channel_id).await != ExclusionNow::Allowed {
+            return Ok(());
+        }
         self.store.insert_worker_run(guild, &run).await?;
         self.silent_pending
             .insert(run.run_id.clone(), batch.channel_id);
