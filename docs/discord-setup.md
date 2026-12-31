@@ -85,7 +85,7 @@ noth doctor   # トークン有効性、guild 参加、MESSAGE_CONTENT intent �
 noth run      # フォアグラウンドで常駐
 ```
 
-OS のサービスとして常駐させる `noth service`([cli.md §2](cli.md#noth-service))は MVP では未実装です。
+OS のサービスとして常駐させる場合は `noth service`([cli.md §2](cli.md#noth-service))が使えます(macOS の launchd user agent / Linux の systemd user unit)。`noth service install` で登録し、`noth service start` で開始します(`install` では開始しません)。Linux ではログアウト後も動かすには `loginctl enable-linger $USER` が必要です。`status` / `stop` / `restart` / `uninstall` を含む手順は [cli.md §2](cli.md#noth-service) を参照してください。
 
 ### 2.6 管理コマンド `/noth context` を使う
 
