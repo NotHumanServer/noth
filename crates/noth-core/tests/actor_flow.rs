@@ -21,19 +21,43 @@ const GUILD: GuildId = 1;
 const GENERAL: ChannelId = 100;
 const RANDOM: ChannelId = 200;
 
-/// 処理の途中で除外が確定する場面を作る。仕掛けたモックが呼ばれたときに 1 回だけ、チャンネルを除外に足して展開まで済ませる
+type Exclusions = noth_core::exclusion::ChannelExclusions;
+
+/// 仕掛けたモックが呼ばれたときに 1 回だけ起こすこと
+enum Interruption {
+    /// チャンネルを除外に足して展開まで済ませる
+    Exclude(Exclusions, ChannelId),
+    /// カテゴリを除外に足すだけで、展開は終わらせない
+    AddOnly(Exclusions, ChannelId),
+    /// 次の 1 回の確認を通した後で、除外が確定したことにする
+    ExcludeAfterNextCheck(Arc<Mutex<Option<usize>>>),
+}
+
+/// 処理の途中で除外が確定する場面を作る
 #[derive(Default)]
-struct ExcludeWhenCalled(Mutex<Option<(noth_core::exclusion::ChannelExclusions, ChannelId)>>);
+struct ExcludeWhenCalled(Mutex<Option<Interruption>>);
 
 impl ExcludeWhenCalled {
-    fn arm(&self, ex: &noth_core::exclusion::ChannelExclusions, channel: ChannelId) {
-        *self.0.lock().unwrap() = Some((ex.clone(), channel));
+    fn arm(&self, ex: &Exclusions, channel: ChannelId) {
+        self.set(Interruption::Exclude(ex.clone(), channel));
+    }
+    fn set(&self, what: Interruption) {
+        *self.0.lock().unwrap() = Some(what);
     }
     async fn fire(&self) {
         let armed = self.0.lock().unwrap().take();
-        if let Some((ex, channel)) = armed {
-            ex.add(channel, 1).await.unwrap();
-            ex.set_expanded([channel]).await;
+        match armed {
+            Some(Interruption::Exclude(ex, channel)) => {
+                ex.add(channel, 1).await.unwrap();
+                ex.set_expanded([channel]).await;
+            }
+            Some(Interruption::AddOnly(ex, category)) => {
+                ex.add(category, 1).await.unwrap();
+            }
+            Some(Interruption::ExcludeAfterNextCheck(checks)) => {
+                *checks.lock().unwrap() = Some(1);
+            }
+            None => {}
         }
     }
 }
@@ -49,7 +73,10 @@ struct MockChannel {
     edits: Mutex<Vec<(ChannelId, MessageId, String, tokio::time::Instant)>>,
     edit_fail: AtomicBool,
     reactions: Mutex<Vec<(ChannelId, MessageId, String)>>,
-    exclusions: std::sync::OnceLock<noth_core::exclusion::ChannelExclusions>,
+    exclusions: std::sync::OnceLock<Exclusions>,
+    /// 残り何回の確認を `exclusions` で通すか。0 になったら `late_exclusions` を返す
+    checks_left: Arc<Mutex<Option<usize>>>,
+    late_exclusions: std::sync::OnceLock<Exclusions>,
 }
 
 #[async_trait]
@@ -57,7 +84,12 @@ impl Channel for MockChannel {
     fn guild_id(&self) -> GuildId {
         GUILD
     }
-    fn exclusions(&self) -> Option<noth_core::exclusion::ChannelExclusions> {
+    fn exclusions(&self) -> Option<Exclusions> {
+        match self.checks_left.lock().unwrap().as_mut() {
+            Some(0) => return self.late_exclusions.get().cloned(),
+            Some(n) => *n -= 1,
+            None => {}
+        }
         self.exclusions.get().cloned()
     }
     async fn run(&self, bus: BusHandle) -> Result<()> {
@@ -620,8 +652,8 @@ impl Harness {
         self.store.insert_message(&msg).await.unwrap();
     }
 
-    async fn attach_exclusions(&self) -> noth_core::exclusion::ChannelExclusions {
-        let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+    async fn attach_exclusions(&self) -> Exclusions {
+        let ex = Exclusions::new(GUILD);
         ex.attach(self.store.clone()).await.unwrap();
         self.channel.exclusions.set(ex.clone()).unwrap();
         ex
@@ -3504,7 +3536,7 @@ async fn restore_skips_rows_of_excluded_channels() {
             .await
             .unwrap();
     }
-    let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+    let ex = Exclusions::new(GUILD);
     ex.attach(store.clone()).await.unwrap();
     ex.set_expanded([RANDOM]).await;
     let batches = noth_core::restore::restore(&store, GUILD).await.unwrap();
@@ -3515,7 +3547,7 @@ async fn restore_skips_rows_of_excluded_channels() {
 #[tokio::test]
 async fn promotion_waits_until_the_expansion_is_ready() {
     let mut h = Harness::new().await;
-    let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+    let ex = Exclusions::new(GUILD);
     ex.set_config([RANDOM]);
     ex.mark_expansion_pending();
     h.channel.exclusions.set(ex.clone()).unwrap();
@@ -3544,7 +3576,7 @@ async fn restore_waits_for_the_expansion_before_judging() {
             .await
             .unwrap();
     }
-    let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+    let ex = Exclusions::new(GUILD);
     ex.attach(store.clone()).await.unwrap();
     ex.set_config([RANDOM]);
     ex.mark_expansion_pending();
@@ -3623,7 +3655,7 @@ async fn excluded_channel_never_reaches_judge_or_layer3() {
     assert_eq!(h.store.buffered_messages(GUILD).await.unwrap().len(), 1);
 
     // 保存先を付けない共有状態。展開が済んだ後でもキューに残っていた分を、actor 側が落とす経路を通す
-    let ex = noth_core::exclusion::ChannelExclusions::new(GUILD);
+    let ex = Exclusions::new(GUILD);
     ex.set_expanded([RANDOM]).await;
     h.channel.exclusions.set(ex).unwrap();
 
@@ -3723,7 +3755,6 @@ async fn nothing_starts_when_the_channel_is_excluded_during_the_judge() {
 
 #[tokio::test]
 async fn judge_waits_for_the_expansion_of_a_category_added_by_command() {
-    const CATEGORY: ChannelId = 900;
     let mut h = Harness::new().await;
     let ex = h.attach_exclusions().await;
     h.router.set(answers("reply_only", 0.0, 0.0));
@@ -3743,7 +3774,6 @@ async fn judge_waits_for_the_expansion_of_a_category_added_by_command() {
 
 #[tokio::test]
 async fn unfinished_expansion_holds_the_batch_without_blocking_the_actor() {
-    const CATEGORY: ChannelId = 900;
     let mut h = Harness::new().await;
     h.actor.set_expansion_wait(Duration::from_millis(10));
     let ex = h.attach_exclusions().await;
@@ -3868,4 +3898,127 @@ async fn no_progress_is_shown_when_the_ack_leaves_no_room_for_the_footer() {
     h.say(GENERAL, "天気調べて").await;
     assert_eq!(h.process_next_job().await, "join");
     assert!(h.channel.edits.lock().unwrap().is_empty());
+}
+
+const CATEGORY: ChannelId = 900;
+
+/// 展開を終わらせないまま GENERAL で話し、展開が済んでから判定に戻った分を処理する
+async fn finish_expansion_and_rejudge(h: &mut Harness, ex: &Exclusions) {
+    // 展開が終わるまでは判定をやり直さず、発言は再起動でも拾える未判定のまま残す
+    assert!(h.sent().is_empty());
+    assert!(h.jobs.try_recv().is_err());
+    assert_eq!(h.store.unjudged_messages(GUILD).await.unwrap().len(), 1);
+    assert!(h.store.buffered_messages(GUILD).await.unwrap().is_empty());
+    assert!(h.store.active_turns(GUILD).await.unwrap().is_empty());
+
+    ex.set_expanded([CATEGORY, RANDOM]).await;
+    assert_eq!(h.process_next_job().await, "judge");
+    assert!(h.jobs.try_recv().is_err());
+    assert_eq!(h.sent().len(), 1);
+    assert!(h.store.unjudged_messages(GUILD).await.unwrap().is_empty());
+    assert!(h.store.buffered_messages(GUILD).await.unwrap().is_empty());
+    let turns = h.store.active_turns(GUILD).await.unwrap();
+    let triggers = turns.iter().filter(|t| t.text.contains("どう思う"));
+    assert_eq!(triggers.count(), 1);
+    assert_eq!(turns.len(), 2);
+}
+
+#[tokio::test]
+async fn unrelated_channel_is_answered_once_when_the_expansion_stalls_during_the_judge() {
+    let mut h = Harness::new().await;
+    h.actor.set_expansion_wait(Duration::from_millis(10));
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    h.router
+        .exclude_on_decide
+        .set(Interruption::AddOnly(ex.clone(), CATEGORY));
+    h.say(GENERAL, "Noth はどう思う?").await;
+    assert!(h.prompts().is_empty());
+    finish_expansion_and_rejudge(&mut h, &ex).await;
+    assert_eq!(h.router_calls(), 2);
+}
+
+#[tokio::test]
+async fn unrelated_channel_is_answered_once_when_the_expansion_stalls_during_generation() {
+    for fail in [false, true] {
+        let mut h = Harness::new().await;
+        h.actor.set_expansion_wait(Duration::from_millis(10));
+        let ex = h.attach_exclusions().await;
+        h.router.set(answers("reply_only", 0.0, 0.0));
+        h.provider.fail.store(fail, Ordering::SeqCst);
+        h.provider
+            .exclude_on_complete
+            .set(Interruption::AddOnly(ex.clone(), CATEGORY));
+        h.say(GENERAL, "Noth はどう思う?").await;
+        assert_eq!(h.prompts().len(), 1);
+        h.provider.fail.store(false, Ordering::SeqCst);
+        finish_expansion_and_rejudge(&mut h, &ex).await;
+        assert_eq!(h.prompts().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn posted_reply_is_recorded_even_if_the_expansion_stalls() {
+    let mut h = Harness::new().await;
+    h.actor.set_expansion_wait(Duration::from_millis(10));
+    let ex = h.attach_exclusions().await;
+    h.router.set(answers("reply_only", 0.0, 0.0));
+    h.provider.script_text("いいと思う\n[Memo] 賛成した");
+    h.channel
+        .exclude_on_send
+        .set(Interruption::AddOnly(ex.clone(), CATEGORY));
+    h.say(GENERAL, "Noth はどう思う?").await;
+    assert_eq!(h.sent().len(), 1);
+    assert_eq!(h.store.active_turns(GUILD).await.unwrap().len(), 2);
+    assert!(memory_file(&h).exists());
+    ex.set_expanded([CATEGORY, RANDOM]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.jobs.try_recv().is_err(), "判定に戻さない");
+}
+
+#[tokio::test]
+async fn worker_starts_after_the_ack_even_if_the_expansion_stalls() {
+    let mut h = Harness::with_worker().await;
+    h.actor.set_expansion_wait(Duration::from_millis(10));
+    let ex = h.attach_exclusions().await;
+    h.router.set(spawn_answers());
+    h.provider.script_text("調べるね\n[Goal]\n天気");
+    h.channel
+        .exclude_on_send
+        .set(Interruption::AddOnly(ex, CATEGORY));
+    h.say(GENERAL, "天気調べて").await;
+    assert_eq!(h.sent().len(), 1);
+    assert_eq!(h.store.active_turns(GUILD).await.unwrap().len(), 2);
+    let worker = h.worker.clone();
+    wait_until(|| worker.started() == 1).await;
+}
+
+/// 直前の確認が無いと、その前の確認より後に確定した除外を見落とす
+#[tokio::test]
+async fn exclusion_is_checked_right_before_ack_reaction_and_silent_run() {
+    for (a, reply) in [
+        (spawn_answers(), "調べるね\n[Goal]\n天気"),
+        // [Goal] が無いので、Ack の代わりに 👀 を付ける場面
+        (spawn_answers(), "たぶん晴れ"),
+    ] {
+        let mut h = Harness::with_worker().await;
+        h.attach_exclusions().await;
+        let late = Exclusions::new(GUILD);
+        late.set_expanded([RANDOM]).await;
+        h.channel.late_exclusions.set(late).unwrap();
+        let after_next = Interruption::ExcludeAfterNextCheck(h.channel.checks_left.clone());
+        if reply.is_empty() {
+            h.router.exclude_on_decide.set(after_next);
+        } else {
+            h.provider.script_text(reply);
+            h.provider.exclude_on_complete.set(after_next);
+        }
+        h.router.set(a);
+        h.say(RANDOM, "天気調べて").await;
+        assert!(h.sent().is_empty());
+        assert!(reactions_of(&h).is_empty());
+        assert_eq!(h.actor.in_flight(), 0);
+        assert!(h.store.active_turns(GUILD).await.unwrap().is_empty());
+        assert!(h.store.active_runs(GUILD).await.unwrap().is_empty());
+    }
 }

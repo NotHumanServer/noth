@@ -446,6 +446,21 @@ impl Store {
         tx.commit().await?;
         Ok(())
     }
+    /// 判定をやり直すため、`mark_judged` の前の状態に戻す。昇格済みの行は触らない
+    pub async fn unmark_judged(&self, ids: &[i64]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE messages SET decision_id = NULL, chunk_id = NULL, is_noise = 0
+                 WHERE id = ? AND promoted_turn_id IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     pub async fn mark_promoted(&self, ids: &[i64], turn_id: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         promote_rows(&mut tx, ids, turn_id).await?;

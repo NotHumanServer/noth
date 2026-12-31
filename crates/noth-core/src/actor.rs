@@ -12,7 +12,6 @@ use crate::command::{CommandEnv, CommandHost, ContextSnapshot};
 use crate::config::{CompactorSettings, Config, HostInfo};
 use crate::deliverable;
 use crate::error::ErrorKind;
-use crate::exclusion::ChannelExclusions;
 use crate::judge::{
     self, Action, ActionInput, DeliveryStyle, JudgeAnswers, JudgeBatch, PendingMessage,
 };
@@ -323,6 +322,15 @@ enum FailureKind {
     Join,
 }
 
+/// 処理の途中で確かめ直した、チャンネルの除外
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusionNow {
+    Allowed,
+    Excluded,
+    /// 展開が間に合わず、カテゴリの配下かが分からない
+    Unknown,
+}
+
 /// main を呼ぶときの router の判定。委譲しなかったときに食い違いを記録するために渡す
 #[derive(Debug, Clone, Copy)]
 enum RouterVerdict {
@@ -482,31 +490,51 @@ impl Actor {
         self.expansion_wait = wait;
     }
 
-    /// 判定や生成の間に除外されたかもしれないので、投稿や記録の直前に確かめる。
-    /// 展開が間に合わず確かめられないときは、除外した側に倒す
-    async fn excluded_meanwhile(&self, channel_id: ChannelId) -> bool {
+    /// 判定や生成の間に除外されたかもしれないので、投稿や記録の直前に確かめる
+    async fn exclusion_now(&self, channel_id: ChannelId) -> ExclusionNow {
         let Some(ex) = self.channel.exclusions() else {
-            return false;
+            return ExclusionNow::Allowed;
         };
-        let excluded =
-            !ex.wait_checked(self.expansion_wait).await || ex.is_channel_excluded(channel_id);
-        if excluded {
+        // 指定そのものなど、展開を待たなくても分かるものは待たない
+        let known =
+            ex.is_channel_excluded(channel_id) || ex.wait_checked(self.expansion_wait).await;
+        if !known {
+            tracing::warn!(
+                channel_id,
+                "除外の展開が終わらず、除外の対象か確かめられません"
+            );
+            return ExclusionNow::Unknown;
+        }
+        if ex.is_channel_excluded(channel_id) {
             tracing::info!(
                 channel_id,
                 "処理の途中でチャンネルが除外されたため、投稿も記録もしません"
             );
+            return ExclusionNow::Excluded;
         }
-        excluded
+        ExclusionNow::Allowed
     }
 
-    /// 除外の展開が済むまで、発言群を actor の外で待たせる。発言は未判定のまま残るので、先に終了しても次の起動で拾う
-    fn hold_until_expanded(&self, ex: ChannelExclusions, batch: JudgeBatch) {
+    /// 除外の展開が済むまで、発言群を actor の外で待たせてから判定に回す。発言は未判定のまま残るので、先に終了しても次の起動で拾う
+    fn hold_until_expanded(&self, batch: JudgeBatch) {
+        let Some(ex) = self.channel.exclusions() else {
+            return;
+        };
         tracing::warn!(channel = %batch.channel_name, "除外の展開が済むまで、発言の Judge を待ちます");
         let jobs = self.jobs.clone();
         tokio::spawn(async move {
             ex.wait_expanded().await;
             let _ = jobs.send(Job::Judge(batch));
         });
+    }
+
+    /// 判定を済ませた発言群を、判定前に戻して待たせる。判定済みのままだと、待つ間に未昇格バッファから昇格して Layer 3 に二重に入り、
+    /// 再起動でも拾われない
+    async fn hold_judged(&self, batch: &JudgeBatch) -> Result<()> {
+        let row_ids: Vec<i64> = batch.messages.iter().map(|m| m.row_id).collect();
+        self.store.unmark_judged(&row_ids).await?;
+        self.hold_until_expanded(batch.clone());
+        Ok(())
     }
 
     /// worker が無効なら 0
@@ -519,7 +547,7 @@ impl Actor {
         let batch = match self.channel.exclusions() {
             Some(ex) => {
                 if !batch.messages.is_empty() && !ex.wait_checked(self.expansion_wait).await {
-                    self.hold_until_expanded(ex, batch);
+                    self.hold_until_expanded(batch);
                     return Ok(());
                 }
                 ex.filter_batch(batch).await
@@ -610,8 +638,14 @@ impl Actor {
             )
             .await?;
 
-        if self.excluded_meanwhile(batch.channel_id).await {
-            return Ok(());
+        match self.exclusion_now(batch.channel_id).await {
+            ExclusionNow::Allowed => {}
+            ExclusionNow::Excluded => return Ok(()),
+            // 未判定のままなので、そのまま判定に戻せる
+            ExclusionNow::Unknown => {
+                self.hold_until_expanded(batch);
+                return Ok(());
+            }
         }
 
         let is_noise = answers.is_noise_for(cued);
@@ -772,8 +806,10 @@ impl Actor {
             .complete_with_typing(batch.channel_id, &prompt, Purpose::Main, None)
             .await;
         // 失敗の知らせも投稿なので、成否を見る前に確かめる
-        if self.excluded_meanwhile(batch.channel_id).await {
-            return Ok(());
+        match self.exclusion_now(batch.channel_id).await {
+            ExclusionNow::Allowed => {}
+            ExclusionNow::Excluded => return Ok(()),
+            ExclusionNow::Unknown => return self.hold_judged(batch).await,
         }
         let completion = match completion {
             Ok(c) => c,
@@ -858,8 +894,19 @@ impl Actor {
             tracing::warn!(error = %e, "応答を投稿できませんでした。バッファに残します");
             return Ok(());
         }
+        // 投稿した後は、除外の対象か分からないだけなら記録する。言ったことを忘れないため。
+        // 後で除外と分かったときの扱いは、除外の前に記録した発言と同じになる
+        let after_post = if silent_reply {
+            ExclusionNow::Allowed
+        } else {
+            self.exclusion_now(batch.channel_id).await
+        };
+        if after_post == ExclusionNow::Excluded {
+            return Ok(());
+        }
         let mut reacted = None;
-        if let Some(emoji) = emoji
+        if after_post == ExclusionNow::Allowed
+            && let Some(emoji) = emoji
             && let Some(message_id) = batch.messages.last().map(|m| m.message_id)
         {
             match self
@@ -878,7 +925,8 @@ impl Actor {
             return Ok(());
         }
 
-        if self.excluded_meanwhile(batch.channel_id).await {
+        if reacted.is_some() && self.exclusion_now(batch.channel_id).await == ExclusionNow::Excluded
+        {
             return Ok(());
         }
         // [Memo] だけの応答は何も投稿しないが、覚えた事実を main が次のターンから知っているよう Layer 3 には残す
@@ -997,6 +1045,11 @@ impl Actor {
         let audience = self
             .audience(&row_ids, batch.channel_id, &batch.channel_name)
             .await?;
+        match self.exclusion_now(batch.channel_id).await {
+            ExclusionNow::Allowed => {}
+            ExclusionNow::Excluded => return Ok(()),
+            ExclusionNow::Unknown => return self.hold_judged(batch).await,
+        }
         // Ack が空なのは Core が依頼を作ったとき。何も言わずに作業を始めると無視されたように見えるので、👀 だけ付ける
         let progress_target = if plan.ack.is_empty() {
             if let Some(last) = batch.messages.last()
@@ -1017,7 +1070,8 @@ impl Actor {
                 }
             }
         };
-        if self.excluded_meanwhile(batch.channel_id).await {
+        // 除外の対象か分からないだけなら続ける。Ack だけが残ると、待たせたままになる
+        if self.exclusion_now(batch.channel_id).await == ExclusionNow::Excluded {
             return Ok(());
         }
         self.note_conversation(batch);
