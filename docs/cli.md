@@ -27,17 +27,19 @@ noth [global-options] <command> [subcommand] [args] [--flags]
 noth init [--non-interactive]
 ```
 
-対話モードでは次の順に進みます。
+対話モードでは、`config.toml` か `.env` が既にあれば最初に上書きしてよいかを確認し、断ると何も変えずに終了します(`profiles/default.md` は別に確認し、断ればそのまま残します)。入力した内容は最後にまとめて書き込みます。
+
+次の順に進みます。
 
 1. Discord Bot トークンを入力。`.env` に `DISCORD_BOT_TOKEN` として保存する。`MESSAGE_CONTENT` 特権インテントを Developer Portal で有効にするよう案内する(メンバー一覧の取得に `GUILD_MEMBERS` 特権インテントも必要になる可能性があり、実装時に確認する)
 2. guild ID と `allowed_users` のユーザー ID を手入力する(Discord の開発者モードで ID をコピーする)。トークンが有効か、Bot が guild に参加しているかは最後の `noth doctor` で確かめる。バイナリが Discord の REST クライアントを直接持たないため、一覧からの選択は行わない
 3. router を選ぶ(`router-systemone` の preset `jev`(既定)/ `clef`、または `router-mention`)。必要なキー(`TYPESAFE_API_KEY`、または `CF_API_TOKEN` と `CF_ACCOUNT_ID`)を `.env` に保存する
 4. ビルドに含まれる module から provider を選び、preset・モデル名・API キーを設定する
 5. ビルドに `tool-web-*` が含まれていれば `TINYFISH_API_KEY` を入力する
-6. `profiles/default.md` の雛形を作成し、`[profile] name = "default"` を設定する
-7. `config.toml` を生成し、`noth doctor` を1回実行して結果を表示する
+6. `config.toml`、`.env`、`profiles/default.md`、`profiles/memory/MEMORY.md`(既にあれば残す)を書き込む
+7. `noth doctor` を1回実行して結果を表示する
 
-`--non-interactive` では雛形だけを生成し、値はすべてプレースホルダにします。
+`--non-interactive` では雛形だけを生成し、値はすべてプレースホルダにします。既にあるファイルは書き換えません。
 
 ### `noth config`
 
@@ -45,13 +47,14 @@ noth init [--non-interactive]
 noth config show                      # 解決済みの設定を表示(.env の値はマスク)
 noth config path                      # config.toml と .env のパス
 noth config check                     # 構文・必須キー・${VAR} の解決を検証
-noth config get <key> [--json]
+noth config get <key> [--json] [--reveal]  # .env 由来の値はマスク。--reveal で実際の値を表示
 noth config set <key> <value>
 noth config unset <key>
 ```
 
 - キーはドット区切り(例: `channel.discord.debounce_secs`)
 - 大文字スネークケースのキー(例: `ANTHROPIC_API_KEY`)は `.env` に書き込む。それ以外は `config.toml` に書く
+- 設定の編集(`noth module` と `noth init` の書き込みを含む)は 1 つずつ行う。他の編集中なら終わるまで待つ。noth の稼働中でも編集できる
 - `set` / `unset` は常駐中なら「再起動が必要」と表示する
 
 ### `noth module`
@@ -155,6 +158,7 @@ noth logs [-f] [-n <lines>]
 $NOTH_HOME/
 ├── config.toml           # 設定本体
 ├── .env                  # シークレット(API キー、Bot トークン)
+├── .noth-edit.lock       # 設定の編集どうしの排他用(中身は空)
 ├── profiles/
 │   ├── default.md        # Layer 1 のキャラクター定義
 │   └── memory/
@@ -397,7 +401,7 @@ OPENCODE_GO_API_KEY=
 TINYFISH_API_KEY=
 ```
 
-`noth init` は有効にした module に必要な変数だけを書き出します。どの module がどの変数を使うかは、リポジトリ直下の `.env.example` にまとめてあります。
+`noth init` は、既定の構成で使う変数を並べた雛形(clef 用の `CF_API_TOKEN` / `CF_ACCOUNT_ID` はコメントアウト)を書き出します。対話モードでは入力した値をそこに埋め、雛形に無い変数は末尾に足します。選ばなかった module の変数も空のまま残ります。どの module がどの変数を使うかは、リポジトリ直下の `.env.example` にまとめてあります。
 
 ### 4.4 profile ファイル
 
