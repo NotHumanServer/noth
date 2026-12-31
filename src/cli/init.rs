@@ -1,6 +1,5 @@
 use std::fs;
-use std::io::{IsTerminal, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -19,11 +18,13 @@ pub async fn run(cfg: Option<&Path>, non_interactive: bool) -> Result<ExitCode> 
     let p = Paths::resolve(cfg)?;
     if non_interactive {
         create_dirs(&p)?;
+        let lock = edit::lock(&p)?;
         write_new(&p.config, template_config(), 0o644)?;
         // シークレットを置くので他ユーザーから読めないようにする
         write_new(&p.env, template_env(), 0o600)?;
         write_new(&p.profile("default"), template_profile(), 0o644)?;
         write_new(&p.memory_file(), &noth_core::memory::template(), 0o600)?;
+        drop(lock);
 
         println!();
         println!("次の手順:");
@@ -61,37 +62,26 @@ fn create_dirs(p: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// 途中で失敗したときに書きかけを残すと次回「既存」と扱われるので、書き終えてから置く。
+/// 確認と書き込みの間に他の noth が作らないよう、`edit::lock` を取ってから呼ぶ
 fn write_new(path: &Path, content: &str, mode: u32) -> Result<()> {
-    let opened = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path);
-    match opened {
-        Ok(mut f) => {
-            f.write_all(content.as_bytes())?;
-            println!("作成: {}", path.display());
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
             println!("スキップ(既存): {}", path.display());
+            return Ok(());
         }
-        Err(e) => return Err(e).with_context(|| format!("{} を書けません", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("{} を確認できません", path.display())),
     }
+    edit::write_atomic(path, content, Some(mode))?;
+    println!("作成: {}", path.display());
     Ok(())
 }
 
 /// 確認のうえ上書きする。既存ファイルの権限は `mode` に揃える
 fn write_overwrite(path: &Path, content: &str, mode: u32) -> Result<()> {
     let existed = path.exists();
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .with_context(|| format!("{} を書けません", path.display()))?;
-    f.write_all(content.as_bytes())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    edit::write_atomic(path, content, Some(mode))?;
     println!(
         "{}: {}",
         if existed { "上書き" } else { "作成" },
@@ -445,6 +435,7 @@ async fn interactive(cfg: Option<&Path>, p: &Paths) -> Result<ExitCode> {
 
     println!();
     create_dirs(p)?;
+    let lock = edit::lock(p)?;
     write_overwrite(&p.config, &config_text, 0o644)?;
     write_overwrite(&p.env, &env_text, 0o600)?;
     if write_profile {
@@ -452,6 +443,7 @@ async fn interactive(cfg: Option<&Path>, p: &Paths) -> Result<ExitCode> {
     }
     // 会話で貯まった記憶を含むので、再実行しても上書きしない
     write_new(&p.memory_file(), &noth_core::memory::template(), 0o600)?;
+    drop(lock);
     println!(
         "profile は {} を編集してキャラクターを調整できます",
         p.profile("default").display()
@@ -466,6 +458,7 @@ async fn interactive(cfg: Option<&Path>, p: &Paths) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use noth_core::config::Config;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn parse_ids_accepts_commas_and_spaces() {
@@ -531,6 +524,26 @@ mod tests {
         let list = edit::enabled_list(&doc);
         assert!(list.iter().all(|m| !m.starts_with("tool-")), "{list:?}");
         assert!(list.contains(&"worker".to_string()));
+    }
+
+    #[test]
+    fn overwrite_replaces_the_file_instead_of_truncating_it() {
+        let dir = std::env::temp_dir().join(format!("noth-init-overwrite-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let env = dir.join(".env");
+        fs::write(&env, "A=old\n").unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o644)).unwrap();
+        // 元の inode に直接書いていれば、こちらの中身も変わる
+        let old = dir.join("old");
+        fs::hard_link(&env, &old).unwrap();
+        write_overwrite(&env, "A=new\n", 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&env).unwrap(), "A=new\n");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "A=old\n");
+        assert_eq!(
+            fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
